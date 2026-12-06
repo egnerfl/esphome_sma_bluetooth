@@ -1,7 +1,7 @@
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.const import CONF_ID
-from esphome.core import CORE
+from esphome.core import CORE, coroutine_with_priority
 from esphome.core.entity_helpers import (
     register_device_class,
     register_unit_of_measurement,
@@ -52,6 +52,21 @@ CONFIG_SCHEMA = cv.Schema(
 ).extend(cv.COMPONENT_SCHEMA)
 
 
+@coroutine_with_priority(-1000)
+async def reserve_devices(max_devices):
+    # Core also emits this define for esphome.devices. Replace it after all
+    # codegen jobs instead of emitting two conflicting capacities.
+    CORE.defines.difference_update(
+        {define for define in CORE.defines if define.name == "ESPHOME_DEVICE_COUNT"}
+    )
+    configured_devices = CORE.config["esphome"].get("devices", [])
+    cg.add_define("ESPHOME_DEVICE_COUNT", len(configured_devices) + max_devices)
+    for device in configured_devices:
+        if "relation" in device:
+            var = await cg.get_variable(device[CONF_ID])
+            cg.add(var.set_relation(device["relation"]))
+
+
 async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
@@ -96,12 +111,16 @@ async def to_code(config):
     # Enable sub-device support so each inverter appears as a separate
     # device in Home Assistant (requires ESPHome >= 2025.7.0).
     max_devices = config[CONF_MAX_DEVICES]
+    cg.add(var.set_max_devices(max_devices))
     cg.add_define("USE_DEVICES")
-    cg.add_define("ESPHOME_DEVICE_COUNT", max_devices + 5)
+    # Inverters are physical devices reached via this node. Allow their relation
+    # to coexist with user-defined child devices.
+    cg.add_define("USE_DEVICE_RELATION")
+    CORE.add_job(reserve_devices, max_devices)
 
     # Reserve StaticVector capacity for runtime-created entities.
-    # Autodiscovery creates ~22 sensors + 6 text + 1 binary per inverter.
-    for _ in range(22 * max_devices):
+    # Autodiscovery creates 23 sensors + 6 text + 1 binary per inverter.
+    for _ in range(23 * max_devices):
         CORE.register_platform_component("sensor", None)
     for _ in range(6 * max_devices):
         CORE.register_platform_component("text_sensor", None)
@@ -120,7 +139,6 @@ async def to_code(config):
     cg.add_define("SMA_DC_IDX_CURRENT", register_device_class("current"))
     cg.add_define("SMA_DC_IDX_TEMPERATURE", register_device_class("temperature"))
     cg.add_define("SMA_DC_IDX_FREQUENCY", register_device_class("frequency"))
-    cg.add_define("SMA_DC_IDX_SIGNAL_STRENGTH", register_device_class("signal_strength"))
     cg.add_define("SMA_DC_IDX_DURATION", register_device_class("duration"))
 
     # Units of measurement

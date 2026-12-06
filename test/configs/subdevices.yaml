@@ -1,0 +1,14 @@
+packages:
+  base: !include automatic.yaml
+
+esphome:
+  devices:
+    - id: auxiliary
+      name: Auxiliary
+      relation: via
+
+sensor:
+  - platform: template
+    device_id: auxiliary
+    name: Auxiliary reading
+    lambda: return 1.0f;

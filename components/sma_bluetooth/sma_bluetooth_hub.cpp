@@ -25,6 +25,11 @@ SmaBluetoothHub *SmaBluetoothHub::instance_ = nullptr;
 void SmaBluetoothHub::setup() {
   ESP_LOGCONFIG(TAG, "Setting up SMA Bluetooth Hub...");
   instance_ = this;
+  device_mutex_ = xSemaphoreCreateMutex();
+  if (device_mutex_ == nullptr) {
+    mark_failed();
+    return;
+  }
 
   // Default passwords if none configured
   if (passwords_.empty()) {
@@ -54,8 +59,12 @@ void SmaBluetoothHub::setup() {
   bt_initialized_ = true;
 
   // Start the FreeRTOS BT task on core 0
-  xTaskCreatePinnedToCore(bt_task_entry, "sma_bt", 8192, this, 2,
-                          (TaskHandle_t *)&bt_task_handle_, 0);
+  if (xTaskCreatePinnedToCore(bt_task_entry, "sma_bt", 8192, this, 2,
+                            (TaskHandle_t *)&bt_task_handle_, 0) != pdPASS) {
+    ESP_LOGE(TAG, "Could not start BT task");
+    mark_failed();
+    return;
+  }
   ESP_LOGI(TAG, "BT task launched");
 }
 
@@ -64,13 +73,8 @@ void SmaBluetoothHub::loop() {
 
   // Publish sensor data from any device that has fresh data
   bool new_sensors_created = false;
-  for (auto *device : devices_) {
-    if (device->is_data_fresh()) {
-      if (device->publish_sensors()) {
-        new_sensors_created = true;
-      }
-      device->clear_data_fresh();
-    }
+  for (auto *device : get_devices_()) {
+    if (device->publish_sensors()) new_sensors_created = true;
   }
 
   // If new auto-sensors were just created at runtime, wait for the BT task to
@@ -82,26 +86,40 @@ void SmaBluetoothHub::loop() {
     ESP_LOGI(TAG, "New sensors created — will reboot after current poll cycle completes...");
   }
 
-  if (reboot_pending_ && poll_cycle_complete_) {
+  if (reboot_pending_ && poll_cycle_complete_ && !should_stop()) {
     poll_cycle_complete_ = false;
     reboot_pending_ = false;
-    save_cached_inverters_();
     ESP_LOGW(TAG, "Poll cycle complete — rebooting in 3s so Home Assistant discovers all sensors...");
-    this->set_timeout("reboot_for_sensors", 3000, []() {
+    this->set_timeout("reboot_for_sensors", 3000, [this]() {
+      if (should_stop()) {
+        reboot_pending_ = true;
+        return;
+      }
       App.safe_reboot();
     });
   }
 
   // Monitor task health
   if (task_error_) {
-    ESP_LOGE(TAG, "BT task error detected, restarting...");
-    task_error_ = false;
-    stop_task_ = true;
-    vTaskDelay(pdMS_TO_TICKS(100));
-    stop_task_ = false;
-    xTaskCreatePinnedToCore(bt_task_entry, "sma_bt", 8192, this, 2,
-                            (TaskHandle_t *)&bt_task_handle_, 0);
+    ESP_LOGE(TAG, "BT task failed to initialize");
+    mark_failed();
   }
+}
+
+void SmaBluetoothHub::on_shutdown() {
+  stop_task_ = true;
+  set_paused(true);
+}
+
+void SmaBluetoothHub::set_paused(bool paused) {
+  paused_ = paused;
+  if (!paused || !spp_mutex_) return;
+  xSemaphoreTake(spp_mutex_, portMAX_DELAY);
+  spp_session_.cancel();
+  uint32_t handle = spp_handle_;
+  bt_connected_ = false;
+  xSemaphoreGive(spp_mutex_);
+  if (handle != 0) esp_spp_disconnect(handle);
 }
 
 void SmaBluetoothHub::dump_config() {
@@ -111,12 +129,21 @@ void SmaBluetoothHub::dump_config() {
   ESP_LOGCONFIG(TAG, "  Inter-inverter delay: %u ms", inter_inverter_delay_ms_);
   ESP_LOGCONFIG(TAG, "  Default passwords: %d configured", (int)passwords_.size());
   ESP_LOGCONFIG(TAG, "  Inverter configs: %d", (int)inverter_configs_.size());
-  ESP_LOGCONFIG(TAG, "  Registered devices: %d", (int)devices_.size());
+  ESP_LOGCONFIG(TAG, "  Registered devices: %d", (int)get_devices_().size());
   ESP_LOGCONFIG(TAG, "  Free heap: %u bytes", esp_get_free_heap_size());
 }
 
 void SmaBluetoothHub::register_device(SmaInverterDevice *device) {
+  if (device_mutex_) xSemaphoreTake(device_mutex_, portMAX_DELAY);
   devices_.push_back(device);
+  if (device_mutex_) xSemaphoreGive(device_mutex_);
+}
+
+std::vector<SmaInverterDevice *> SmaBluetoothHub::get_devices_() const {
+  if (device_mutex_) xSemaphoreTake(device_mutex_, portMAX_DELAY);
+  auto devices = devices_;
+  if (device_mutex_) xSemaphoreGive(device_mutex_);
+  return devices;
 }
 
 // ============================================================
@@ -126,7 +153,8 @@ void SmaBluetoothHub::register_device(SmaInverterDevice *device) {
 bool SmaBluetoothHub::init_bt_stack() {
   rx_stream_buf_ = xStreamBufferCreate(4096, 1);
   bt_event_group_ = xEventGroupCreate();
-  if (!rx_stream_buf_ || !bt_event_group_) {
+  spp_mutex_ = xSemaphoreCreateMutex();
+  if (!rx_stream_buf_ || !bt_event_group_ || !spp_mutex_) {
     ESP_LOGE(TAG, "Failed to create FreeRTOS primitives");
     return false;
   }
@@ -187,10 +215,16 @@ void SmaBluetoothHub::spp_callback(esp_spp_cb_event_t event, esp_spp_cb_param_t 
   switch (event) {
     case ESP_SPP_INIT_EVT:
       ESP_LOGD(TAG, "SPP_INIT_EVT status=%d", param->init.status);
-      xEventGroupSetBits(self->bt_event_group_, BT_EVT_SPP_INIT);
+      if (param->init.status == ESP_SPP_SUCCESS)
+        xEventGroupSetBits(self->bt_event_group_, BT_EVT_SPP_INIT);
       break;
 
-    case ESP_SPP_DISCOVERY_COMP_EVT:
+    case ESP_SPP_DISCOVERY_COMP_EVT: {
+      xSemaphoreTake(self->spp_mutex_, portMAX_DELAY);
+      if (!self->spp_session_.finish_discovery()) {
+        xSemaphoreGive(self->spp_mutex_);
+        break;
+      }
       if (param->disc_comp.status == ESP_SPP_SUCCESS && param->disc_comp.scn_num > 0) {
         self->discovered_scn_ = param->disc_comp.scn[0];
         ESP_LOGD(TAG, "SPP discovery: SCN=%d", self->discovered_scn_);
@@ -199,31 +233,58 @@ void SmaBluetoothHub::spp_callback(esp_spp_cb_event_t event, esp_spp_cb_param_t 
         ESP_LOGW(TAG, "SPP discovery failed, using SCN=1");
       }
       xEventGroupSetBits(self->bt_event_group_, BT_EVT_DISC_DONE);
+      xSemaphoreGive(self->spp_mutex_);
+      break;
+    }
+
+    case ESP_SPP_CL_INIT_EVT:
+      xSemaphoreTake(self->spp_mutex_, portMAX_DELAY);
+      if (self->spp_session_.client_initialized(
+              param->cl_init.status == ESP_SPP_SUCCESS, param->cl_init.handle)) {
+        xEventGroupSetBits(self->bt_event_group_, BT_EVT_DISCONNECTED);
+      }
+      xSemaphoreGive(self->spp_mutex_);
       break;
 
-    case ESP_SPP_OPEN_EVT:
-      if (param->open.status == ESP_SPP_SUCCESS) {
+    case ESP_SPP_OPEN_EVT: {
+      xSemaphoreTake(self->spp_mutex_, portMAX_DELAY);
+      bool accepted = self->spp_session_.finish_open(
+          param->open.status == ESP_SPP_SUCCESS, param->open.rem_bda, self->should_stop());
+      if (accepted) {
         self->spp_handle_ = param->open.handle;
         self->bt_connected_ = true;
-        ESP_LOGD(TAG, "SPP connected, handle=%lu", (unsigned long)self->spp_handle_);
+        xEventGroupSetBits(self->bt_event_group_, BT_EVT_CONNECTED);
       } else {
-        ESP_LOGE(TAG, "SPP open failed: %d", param->open.status);
-        self->bt_connected_ = false;
+        xEventGroupSetBits(self->bt_event_group_, BT_EVT_DISCONNECTED);
       }
-      xEventGroupSetBits(self->bt_event_group_, BT_EVT_CONNECTED);
+      xSemaphoreGive(self->spp_mutex_);
+      if (!accepted && param->open.status == ESP_SPP_SUCCESS)
+        esp_spp_disconnect(param->open.handle);
       break;
+    }
 
     case ESP_SPP_CLOSE_EVT:
-      self->bt_connected_ = false;
-      self->spp_handle_ = 0;
-      ESP_LOGD(TAG, "SPP disconnected");
-      xEventGroupSetBits(self->bt_event_group_, BT_EVT_DISCONNECTED);
+      xSemaphoreTake(self->spp_mutex_, portMAX_DELAY);
+      if (self->spp_session_.close_pending(param->close.handle))
+        xEventGroupSetBits(self->bt_event_group_, BT_EVT_DISCONNECTED);
+      if (param->close.handle == self->spp_handle_) {
+        self->bt_connected_ = false;
+        self->spp_handle_ = 0;
+        xEventGroupSetBits(self->bt_event_group_, BT_EVT_DISCONNECTED);
+      }
+      xSemaphoreGive(self->spp_mutex_);
       break;
 
     case ESP_SPP_DATA_IND_EVT:
-      if (param->data_ind.len > 0 && self->rx_stream_buf_) {
-        xStreamBufferSend(self->rx_stream_buf_, param->data_ind.data,
-                          param->data_ind.len, pdMS_TO_TICKS(100));
+      if (self->bt_connected_ && param->data_ind.handle == self->spp_handle_ &&
+          param->data_ind.len > 0 && self->rx_stream_buf_) {
+        size_t written = xStreamBufferSend(self->rx_stream_buf_, param->data_ind.data,
+                                           param->data_ind.len, 0);
+        if (written != param->data_ind.len) {
+          self->bt_connected_ = false;
+          esp_spp_disconnect(param->data_ind.handle);
+          xEventGroupSetBits(self->bt_event_group_, BT_EVT_DISCONNECTED);
+        }
       }
       break;
 
@@ -261,15 +322,16 @@ void SmaBluetoothHub::gap_callback(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_pa
                  dev.name.c_str(),
                  dev.mac[0], dev.mac[1], dev.mac[2],
                  dev.mac[3], dev.mac[4], dev.mac[5]);
+        xSemaphoreTake(self->device_mutex_, portMAX_DELAY);
         self->discovered_.push_back(dev);
+        xSemaphoreGive(self->device_mutex_);
       }
       break;
     }
 
     case ESP_BT_GAP_DISC_STATE_CHANGED_EVT:
       if (param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STOPPED) {
-        ESP_LOGD(TAG, "GAP discovery completed, found %d SMA device(s)",
-                 (int)self->discovered_.size());
+        ESP_LOGD(TAG, "GAP discovery completed");
         self->discovery_complete_ = true;
       }
       break;
@@ -298,7 +360,7 @@ void SmaBluetoothHub::gap_callback(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_pa
 // ============================================================
 
 void SmaBluetoothHub::bt_send_packet(uint8_t *data, uint16_t len) {
-  if (spp_handle_ == 0) {
+  if (should_stop() || !bt_connected_ || spp_handle_ == 0) {
     ESP_LOGW(TAG, "bt_send_packet: not connected");
     return;
   }
@@ -310,21 +372,26 @@ void SmaBluetoothHub::bt_send_packet(uint8_t *data, uint16_t len) {
 
 uint8_t SmaBluetoothHub::bt_get_byte(uint32_t timeout_ms) {
   uint8_t byte = 0;
-  size_t received = xStreamBufferReceive(rx_stream_buf_, &byte, 1,
-                                          pdMS_TO_TICKS(timeout_ms));
-  if (received == 0) {
-    read_timeout_ = true;
-    return 0;
+  TickType_t start = xTaskGetTickCount();
+  TickType_t timeout = pdMS_TO_TICKS(timeout_ms);
+  while (!should_stop() && bt_connected_) {
+    TickType_t elapsed = xTaskGetTickCount() - start;
+    if (elapsed >= timeout) break;
+    TickType_t wait = std::min(timeout - elapsed, pdMS_TO_TICKS(100));
+    if (xStreamBufferReceive(rx_stream_buf_, &byte, 1, wait) == 1) {
+      read_timeout_ = false;
+      return byte;
+    }
   }
-  read_timeout_ = false;
-  return byte;
+  read_timeout_ = true;
+  return 0;
 }
 
 void SmaBluetoothHub::bt_flush_rx() {
   if (!rx_stream_buf_) return;
   uint8_t tmp[64];
-  while (xStreamBufferReceive(rx_stream_buf_, tmp, sizeof(tmp),
-                               pdMS_TO_TICKS(10)) > 0) {
+  for (size_t discarded = 0; discarded < 4096 &&
+       xStreamBufferReceive(rx_stream_buf_, tmp, sizeof(tmp), 0) > 0; discarded += sizeof(tmp)) {
     // discard
   }
 }
@@ -333,18 +400,50 @@ void SmaBluetoothHub::bt_flush_rx() {
 //  SPP connection management
 // ============================================================
 
+bool SmaBluetoothHub::wait_or_stop(uint32_t delay_ms) const {
+  const TickType_t start = xTaskGetTickCount();
+  const TickType_t duration = pdMS_TO_TICKS(delay_ms);
+  while (!should_stop()) {
+    TickType_t elapsed = xTaskGetTickCount() - start;
+    if (elapsed >= duration) return true;
+    vTaskDelay(std::min(duration - elapsed, std::max<TickType_t>(1, pdMS_TO_TICKS(100))));
+  }
+  return false;
+}
+
+EventBits_t SmaBluetoothHub::wait_bt_event_(EventBits_t events, uint32_t timeout_ms) {
+  const TickType_t start = xTaskGetTickCount();
+  const TickType_t timeout = pdMS_TO_TICKS(timeout_ms);
+  while (!should_stop()) {
+    TickType_t elapsed = xTaskGetTickCount() - start;
+    if (elapsed >= timeout) break;
+    EventBits_t bits = xEventGroupWaitBits(bt_event_group_, events, pdFALSE, pdFALSE,
+        std::min(timeout - elapsed, std::max<TickType_t>(1, pdMS_TO_TICKS(100))));
+    if (bits & events) return bits;
+  }
+  return 0;
+}
+
 bool SmaBluetoothHub::spp_connect(const uint8_t mac[6]) {
   // Retry the entire SPP connect sequence (discovery + connect) once on failure.
   // Some inverters need a second attempt after the BT link warms up.
   for (int attempt = 0; attempt < 2; attempt++) {
+    if (should_stop()) return false;
     if (attempt > 0) {
       ESP_LOGD(TAG, "SPP connect retry (attempt %d)", attempt + 1);
       // Tear down any partial connection (ACL link may exist even without SPP handle)
       spp_disconnect_full(mac);
-      vTaskDelay(pdMS_TO_TICKS(3000));
+      if (!wait_or_stop(3000)) return false;
     }
 
+    xSemaphoreTake(spp_mutex_, portMAX_DELAY);
+    bool started = !should_stop() && spp_session_.begin_discovery(mac);
     xEventGroupClearBits(bt_event_group_, BT_EVT_DISC_DONE | BT_EVT_CONNECTED | BT_EVT_DISCONNECTED);
+    xSemaphoreGive(spp_mutex_);
+    if (!started) {
+      ESP_LOGD(TAG, "Waiting for previous SPP request to finish");
+      return false;
+    }
     bt_flush_rx();
 
     // Phase 1: SPP service discovery
@@ -354,54 +453,71 @@ bool SmaBluetoothHub::spp_connect(const uint8_t mac[6]) {
     esp_err_t err = esp_spp_start_discovery((uint8_t *)mac);
     if (err != ESP_OK) {
       ESP_LOGE(TAG, "spp_start_discovery: %s", esp_err_to_name(err));
+      xSemaphoreTake(spp_mutex_, portMAX_DELAY);
+      spp_session_.finish_discovery();
+      xSemaphoreGive(spp_mutex_);
       continue;
     }
 
-    EventBits_t bits = xEventGroupWaitBits(bt_event_group_, BT_EVT_DISC_DONE,
-                                            pdFALSE, pdFALSE, pdMS_TO_TICKS(20000));
+    EventBits_t bits = wait_bt_event_(BT_EVT_DISC_DONE, 20000);
     if (!(bits & BT_EVT_DISC_DONE)) {
-      ESP_LOGE(TAG, "SPP discovery timeout");
-      continue;
+      spp_disconnect();
+      return false;
     }
 
     // Phase 2: SPP connect
     ESP_LOGD(TAG, "SPP connecting, SCN=%d", discovered_scn_);
+    xSemaphoreTake(spp_mutex_, portMAX_DELAY);
+    started = !should_stop() && spp_session_.begin_open();
     xEventGroupClearBits(bt_event_group_, BT_EVT_CONNECTED | BT_EVT_DISCONNECTED);
+    xSemaphoreGive(spp_mutex_);
+    if (!started) {
+      spp_disconnect();
+      return false;
+    }
 
     err = esp_spp_connect(ESP_SPP_SEC_AUTHENTICATE, ESP_SPP_ROLE_MASTER,
                            discovered_scn_, (uint8_t *)mac);
     if (err != ESP_OK) {
       ESP_LOGE(TAG, "spp_connect: %s", esp_err_to_name(err));
+      xSemaphoreTake(spp_mutex_, portMAX_DELAY);
+      spp_session_.finish_open(false, mac, true);
+      xSemaphoreGive(spp_mutex_);
       continue;
     }
 
-    bits = xEventGroupWaitBits(bt_event_group_, BT_EVT_CONNECTED | BT_EVT_DISCONNECTED,
-                                pdFALSE, pdFALSE, pdMS_TO_TICKS(30000));
-    if (!(bits & BT_EVT_CONNECTED)) {
-      ESP_LOGE(TAG, "SPP connect timeout");
+    bits = wait_bt_event_(BT_EVT_CONNECTED | BT_EVT_DISCONNECTED, 30000);
+    if (!(bits & BT_EVT_CONNECTED) || !bt_connected_ || spp_handle_ == 0 || should_stop()) {
+      spp_disconnect();
+      if (!(bits & BT_EVT_DISCONNECTED) || should_stop()) return false;
       continue;
     }
 
     ESP_LOGD(TAG, "SPP connected");
-    bt_flush_rx();
-
-    // Brief settling delay — let RFCOMM channel stabilize before SMA protocol
-    vTaskDelay(pdMS_TO_TICKS(500));
     return true;
   }
 
+  spp_disconnect();
   return false;
 }
 
 void SmaBluetoothHub::spp_disconnect() {
-  if (spp_handle_ != 0) {
-    esp_spp_disconnect((uint32_t)spp_handle_);
+  xSemaphoreTake(spp_mutex_, portMAX_DELAY);
+  spp_session_.cancel();
+  bt_connected_ = false;
+  uint32_t handle = spp_handle_;
+  xSemaphoreGive(spp_mutex_);
+  if (handle != 0) {
+    xEventGroupClearBits(bt_event_group_, BT_EVT_DISCONNECTED);
+    esp_spp_disconnect(handle);
     // Wait briefly for disconnect event
     xEventGroupWaitBits(bt_event_group_, BT_EVT_DISCONNECTED,
                          pdFALSE, pdFALSE, pdMS_TO_TICKS(3000));
     // Always clear the handle — if the callback didn't arrive in time the
     // handle is stale and must not be used for the next connection attempt.
-    spp_handle_ = 0;
+    xSemaphoreTake(spp_mutex_, portMAX_DELAY);
+    if (spp_handle_ == handle) spp_handle_ = 0;
+    xSemaphoreGive(spp_mutex_);
   }
   bt_connected_ = false;
 }
@@ -418,7 +534,7 @@ void SmaBluetoothHub::spp_disconnect_full(const uint8_t mac[6]) {
     ESP_LOGD(TAG, "Removed bond for clean reconnect");
   }
   // Small delay for the HCI disconnect to propagate
-  vTaskDelay(pdMS_TO_TICKS(500));
+  wait_or_stop(500);
 }
 
 // ============================================================
@@ -426,7 +542,9 @@ void SmaBluetoothHub::spp_disconnect_full(const uint8_t mac[6]) {
 // ============================================================
 
 void SmaBluetoothHub::run_discovery_scan() {
+  xSemaphoreTake(device_mutex_, portMAX_DELAY);
   discovered_.clear();
+  xSemaphoreGive(device_mutex_);
   discovery_complete_ = false;
 
   ESP_LOGD(TAG, "Starting GAP discovery scan...");
@@ -438,7 +556,7 @@ void SmaBluetoothHub::run_discovery_scan() {
 
   // Wait for discovery to complete (max ~13s)
   uint32_t start = xTaskGetTickCount();
-  while (!discovery_complete_ && !stop_task_) {
+  while (!discovery_complete_ && !should_stop()) {
     vTaskDelay(pdMS_TO_TICKS(500));
     if ((xTaskGetTickCount() - start) > pdMS_TO_TICKS(20000)) {
       ESP_LOGD(TAG, "GAP discovery timeout, cancelling");
@@ -446,9 +564,16 @@ void SmaBluetoothHub::run_discovery_scan() {
       break;
     }
   }
+  if (!discovery_complete_) {
+    esp_bt_gap_cancel_discovery();
+    return;
+  }
 
   // Process discovered devices
-  for (const auto &disc : discovered_) {
+  xSemaphoreTake(device_mutex_, portMAX_DELAY);
+  auto discovered = discovered_;
+  xSemaphoreGive(device_mutex_);
+  for (const auto &disc : discovered) {
     // Check configured inverters list
     if (!inverter_configs_.empty() && !is_configured(disc.mac)) {
       ESP_LOGD(TAG, "Skipping %s (not in inverters list)", disc.name.c_str());
@@ -484,7 +609,7 @@ const InverterConfig *SmaBluetoothHub::find_inverter_config(const uint8_t mac[6]
 }
 
 SmaInverterDevice *SmaBluetoothHub::find_device_by_mac(const uint8_t mac[6]) const {
-  for (auto *dev : devices_) {
+  for (auto *dev : get_devices_()) {
     if (memcmp(dev->bt_address(), mac, 6) == 0) return dev;
   }
   return nullptr;
@@ -492,6 +617,10 @@ SmaInverterDevice *SmaBluetoothHub::find_device_by_mac(const uint8_t mac[6]) con
 
 SmaInverterDevice *SmaBluetoothHub::create_discovered_device(const uint8_t mac[6],
                                                                const std::string &bt_name) {
+  if (get_devices_().size() >= max_devices_) {
+    ESP_LOGW(TAG, "Discovery reached max_devices=%u", (unsigned)max_devices_);
+    return nullptr;
+  }
   auto *dev = new SmaInverterDevice();
 
   char mac_str[18];
@@ -518,8 +647,7 @@ SmaInverterDevice *SmaBluetoothHub::create_discovered_device(const uint8_t mac[6
 }
 
 void SmaBluetoothHub::trigger_discovery() {
-  // Can be called from a button/lambda
-  run_discovery_scan();
+  discovery_requested_ = true;
 }
 
 void SmaBluetoothHub::erase_nvs_cache() {
@@ -579,36 +707,38 @@ void SmaBluetoothHub::bt_task_loop() {
   while (!stop_task_) {
     // External pause gate (see set_paused())
     if (paused_) {
-      vTaskDelay(pdMS_TO_TICKS(5000));
+      vTaskDelay(pdMS_TO_TICKS(100));
       continue;
     }
 
     // Night mode check
     if (is_nighttime()) {
       ESP_LOGD(TTAG, "Night mode, sleeping 60 s");
-      vTaskDelay(pdMS_TO_TICKS(60 * 1000));
+      wait_or_stop(60 * 1000);
       continue;
     }
 
     // Run discovery periodically if enabled
-    if (discovery_enabled_) {
+    bool requested = discovery_requested_.exchange(false);
+    if (discovery_enabled_ || requested) {
       uint32_t now_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
-      if (last_discovery_ms == 0 || (now_ms - last_discovery_ms) > 5 * 60 * 1000) {
+      if (requested || last_discovery_ms == 0 || (now_ms - last_discovery_ms) > 5 * 60 * 1000) {
         run_discovery_scan();
         last_discovery_ms = now_ms;
       }
     }
 
     // No devices? Wait and retry
-    if (devices_.empty()) {
+    auto devices = get_devices_();
+    if (devices.empty()) {
       ESP_LOGD(TTAG, "No devices registered, waiting 30s...");
-      vTaskDelay(pdMS_TO_TICKS(30000));
+      wait_or_stop(30000);
       continue;
     }
 
     // Poll each device sequentially
     bool any_polled = false;
-    for (auto *device : devices_) {
+    for (auto *device : devices) {
       if (stop_task_ || paused_) break;
 
       // Check if it's time to poll this device
@@ -620,8 +750,7 @@ void SmaBluetoothHub::bt_task_loop() {
 
       // Exponential backoff on errors
       if (device->consecutive_errors() >= 3) {
-        uint32_t backoff = device->consecutive_errors() * 30000;
-        if (backoff > 300000) backoff = 300000;  // cap at 5 min
+        uint32_t backoff = std::min(device->consecutive_errors(), uint32_t(10)) * 30000;
         if (device->last_poll_ms() != 0 &&
             (now_ms - device->last_poll_ms()) < backoff) {
           continue;
@@ -631,6 +760,8 @@ void SmaBluetoothHub::bt_task_loop() {
       ESP_LOGD(TTAG, "Polling %s...", device->mac_string().c_str());
 
       bool ok = device->poll(this);
+      // An intentional pause/shutdown is not an inverter failure.
+      if (should_stop()) break;
       device->set_last_poll_ms(xTaskGetTickCount() * portTICK_PERIOD_MS);
 
       if (ok) {
@@ -651,41 +782,30 @@ void SmaBluetoothHub::bt_task_loop() {
                    device->mac_string().c_str(), device->consecutive_errors());
         }
 
-        // If BT stack appears stuck (many consecutive failures), reboot.
-        // HCI command timeouts and stale ACL links can put the stack in an
-        // unrecoverable state that only a full reboot can fix.
-        if (device->consecutive_errors() >= 10) {
-          ESP_LOGE(TTAG, "BT stack appears stuck after %u failures — rebooting",
-                   device->consecutive_errors());
-          vTaskDelay(pdMS_TO_TICKS(1000));
-          esp_restart();
-        }
       }
 
       any_polled = true;
 
       // Inter-inverter delay
       if (!stop_task_) {
-        vTaskDelay(pdMS_TO_TICKS(inter_inverter_delay_ms_));
+        wait_or_stop(inter_inverter_delay_ms_);
       }
     }
 
     // Signal main loop that one full pass through all devices is done.
-    // Only signal if at least one device was actually polled successfully
-    // (at night all inverters are off, so polls fail — don't signal then).
-    if (any_polled) {
-      poll_cycle_complete_ = true;
-
+    // Never schedule the discovery reboot while a user has paused polling.
+    if (any_polled && !should_stop()) {
       // Save working passwords to NVS after first successful cycle
-      if (!nvs_passwords_saved) {
+      if (!nvs_passwords_saved || reboot_pending_) {
         save_cached_inverters_();
         nvs_passwords_saved = true;
       }
+      poll_cycle_complete_ = true;
     }
 
     if (!any_polled) {
       // All devices recently polled; sleep until next one is due
-      vTaskDelay(pdMS_TO_TICKS(5000));
+      wait_or_stop(5000);
     }
   }
 
@@ -720,7 +840,7 @@ void SmaBluetoothHub::save_cached_inverters_() {
 
   // Deduplicate entries by MAC to ensure one entry per unique inverter
   std::vector<SmaInverterDevice *> unique;
-  for (auto *dev : devices_) {
+  for (auto *dev : get_devices_()) {
     bool dup = false;
     for (auto *u : unique) {
       if (same_mac_(u->mac_string(), dev->mac_string())) { dup = true; break; }
@@ -737,10 +857,12 @@ void SmaBluetoothHub::save_cached_inverters_() {
     nvs_set_str(handle, key_mac, unique[i]->mac_string().c_str());
 
     // Save working password if known
+    char key_pw[16];
+    snprintf(key_pw, sizeof(key_pw), "inv_pw_%u", i);
     if (unique[i]->has_password()) {
-      char key_pw[16];
-      snprintf(key_pw, sizeof(key_pw), "inv_pw_%u", i);
       nvs_set_str(handle, key_pw, unique[i]->password());
+    } else {
+      nvs_erase_key(handle, key_pw);
     }
   }
 
@@ -766,7 +888,7 @@ void SmaBluetoothHub::restore_cached_inverters_() {
 
   ESP_LOGD(TAG, "NVS: found %u cached inverter(s)", count);
 
-  for (uint8_t i = 0; i < count; i++) {
+  for (uint8_t i = 0; i < count && cached_inverter_configs_.size() < max_devices_; i++) {
     char key_mac[16];
     snprintf(key_mac, sizeof(key_mac), "inv_mac_%u", i);
 
@@ -795,6 +917,7 @@ void SmaBluetoothHub::restore_cached_inverters_() {
       size_t pw_len = sizeof(pw_buf);
       if (nvs_get_str(handle, key_pw, pw_buf, &pw_len) == ESP_OK && pw_buf[0] != '\0') {
         cfg.password = pw_buf;
+        cfg.password_from_cache = true;
         ESP_LOGD(TAG, "  Restored password for inverter[%u]", i);
       }
 
@@ -854,10 +977,18 @@ void SmaBluetoothHub::pre_create_devices_() {
   ESP_LOGD(TAG, "pre_create_devices_: will create %d device(s)", (int)to_create.size());
 
   for (auto *cfg : to_create) {
+    if (find_device_by_mac(cfg->mac) != nullptr) continue;
+    if (get_devices_().size() >= max_devices_) {
+      ESP_LOGW(TAG, "Configured/cached inverters exceed max_devices=%u", (unsigned)max_devices_);
+      break;
+    }
     // Create the device
     auto *dev = new SmaInverterDevice();
     dev->set_mac_address(cfg->mac_string);
-    if (!cfg->password.empty()) dev->set_password(cfg->password);
+    if (!cfg->password.empty()) {
+      if (cfg->password_from_cache) dev->set_working_password(cfg->password);
+      else dev->set_password(cfg->password);
+    }
     if (!cfg->name.empty()) dev->set_name_prefix(cfg->name);
 
     // Build device name: user-configured name > MAC (always stable)

@@ -205,6 +205,8 @@ struct InverterData {
   int32_t  InvTemp{0};
   uint64_t EToday{0};
   uint64_t ETotal{0};
+  bool has_energy_today{false};
+  bool has_total_energy{false};
   time_t   LastTime{0};
   uint64_t OperationTime{0};
   uint64_t FeedInTime{0};
@@ -338,12 +340,93 @@ inline uint64_t get_u64(const uint8_t *buf) {
   return (uint64_t)get_u32(buf) | ((uint64_t)get_u32(buf + 4) << 32);
 }
 
-inline uint32_t get_attribute(const uint8_t *recptr) {
-  uint8_t data_type = recptr[0] >> 4;  // upper nibble
-  if (data_type == DT_STATUS) {
-    return get_u32(recptr + 16);
+// Missing counter values must not manufacture an energy-meter reset in HA.
+inline bool read_counter_record(const uint8_t *record, size_t length, uint64_t &value) {
+  if (length != 16) return false;
+  uint64_t candidate = get_u64(record + 8);
+  if (candidate == uint64_t(NaN_S64) || candidate == NaN_U64) return false;
+  value = candidate;
+  return true;
+}
+
+inline bool update_energy_record(InverterData &data, DisplayData &display,
+                                 uint16_t lri, const uint8_t *record, size_t length) {
+  uint64_t value;
+  if (!read_counter_record(record, length, value)) return false;
+  if (lri == MeteringDyWhOut) {
+    data.EToday = value;
+    display.EToday = tokWh(value);
+    data.has_energy_today = true;
+  } else if (lri == MeteringTotWhOut) {
+    data.ETotal = value;
+    display.ETotal = tokWh(value);
+    data.has_total_energy = true;
+  } else {
+    return false;
+  }
+  data.data_received |= InverterData::DATA_ENERGY;
+  return true;
+}
+
+inline int mppt_index(uint32_t code) {
+  uint8_t channel = code & 0xFF;
+  return channel == 1 || channel == 2 ? channel - 1 : -1;
+}
+
+inline uint32_t get_attribute(const uint8_t *recptr, size_t length) {
+  if (length < 12) return 0;
+  if ((get_u32(recptr) >> 24) == DT_STATUS) {
+    for (size_t i = 8; i + 4 <= length; i += 4) {
+      uint32_t attr = get_u32(recptr + i);
+      if ((attr & 0x00FFFFFF) == 0xFFFFFE) break;
+      if ((attr >> 24) == 1) return attr & 0x00FFFFFF;
+    }
+    return 0;
   }
   return get_u32(recptr + 8);
+}
+
+template<typename ReadByte>
+E_RC read_l1_frame(ReadByte read_byte, uint8_t *buf, size_t capacity, size_t &length) {
+  length = 0;
+  if (capacity < sizeof(L1Hdr)) return E_OVERFLOW;
+  for (size_t i = 0; i < sizeof(L1Hdr); i++) {
+    if (!read_byte(buf[i])) return E_NODATA;
+  }
+  if (buf[0] != 0x7E) return E_INVRESP;
+  if ((buf[0] ^ buf[1] ^ buf[2]) != buf[3]) return E_CHKSUM;
+  size_t expected = get_u16(buf + 1);
+  if (expected < sizeof(L1Hdr) || expected > capacity) return E_INVRESP;
+  for (size_t i = sizeof(L1Hdr); i < expected; i++) {
+    if (!read_byte(buf[i])) return E_NODATA;
+  }
+  length = expected;
+  return E_OK;
+}
+
+inline E_RC append_l2_payload(const uint8_t *data, size_t length, uint8_t *buf,
+                             size_t capacity, size_t &position, bool &escaped) {
+  for (size_t i = 0; i < length; i++) {
+    if (!escaped && data[i] == 0x7D) {
+      escaped = true;
+      continue;
+    }
+    if (position >= capacity) return E_OVERFLOW;
+    buf[position++] = escaped ? data[i] ^ 0x20 : data[i];
+    escaped = false;
+  }
+  return E_OK;
+}
+
+inline size_t inverter_record_size(const uint8_t *packet, size_t length) {
+  if (length < 44 || packet[5] < 9) return 0;
+  uint32_t first = get_u32(packet + 33), last = get_u32(packet + 37);
+  if (last < first || last - first == UINT32_MAX) return 0;
+  size_t count = size_t(last - first) + 1;
+  size_t payload = 4 * size_t(packet[5] - 9);
+  if (payload != length - 44 || payload % count != 0) return 0;
+  size_t size = payload / count;
+  return size >= 8 && size % 4 == 0 ? size : 0;
 }
 
 inline void get_version(uint32_t version, char *out) {
