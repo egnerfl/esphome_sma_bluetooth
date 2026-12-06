@@ -4,11 +4,13 @@
 
 #include "esphome/core/component.h"
 #include "sma_protocol.h"
+#include "sma_connection.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/stream_buffer.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
 
 #include "esp_bt.h"
 #include "esp_bt_main.h"
@@ -17,6 +19,7 @@
 
 #include <string>
 #include <vector>
+#include <atomic>
 
 namespace esphome {
 namespace sma_bluetooth {
@@ -28,6 +31,7 @@ struct InverterConfig {
   std::string mac_string;
   std::string name;       // friendly name prefix for sensors
   std::string password;   // per-inverter override (empty = use defaults)
+  bool password_from_cache{false};
 
   void parse_mac_from_string() {
     if (mac_string.size() >= 17) {
@@ -47,12 +51,14 @@ class SmaBluetoothHub : public Component {
   void setup() override;
   void loop() override;
   void dump_config() override;
+  void on_shutdown() override;
   float get_setup_priority() const override { return setup_priority::AFTER_BLUETOOTH; }
 
   // Configuration setters (called from generated code)
   void set_discovery_enabled(bool v) { discovery_enabled_ = v; }
   void set_query_delay_ms(uint32_t v) { query_delay_ms_ = v; }
   void set_inter_inverter_delay_ms(uint32_t v) { inter_inverter_delay_ms_ = v; }
+  void set_max_devices(size_t v) { max_devices_ = v; }
   void add_password(const std::string &pw) { passwords_.push_back(pw); }
   void add_inverter_config(InverterConfig entry) {
     entry.parse_mac_from_string();
@@ -61,8 +67,10 @@ class SmaBluetoothHub : public Component {
 
   // External pause gate. While paused, the BT task opens no connections
   // (useful during OTA uploads or when inverters are unpowered).
-  void set_paused(bool p) { paused_ = p; }
+  void set_paused(bool p);
   bool is_paused() const { return paused_; }
+  bool should_stop() const { return stop_task_ || paused_; }
+  bool wait_or_stop(uint32_t delay_ms) const;
 
   // Device registration
   void register_device(SmaInverterDevice *device);
@@ -99,6 +107,7 @@ class SmaBluetoothHub : public Component {
 
   // BT stack init
   bool init_bt_stack();
+  EventBits_t wait_bt_event_(EventBits_t events, uint32_t timeout_ms);
 
   // Discovery
   void run_discovery_scan();
@@ -113,6 +122,7 @@ class SmaBluetoothHub : public Component {
 
   // Pre-create devices/sensors during setup (before API connects)
   void pre_create_devices_();
+  std::vector<SmaInverterDevice *> get_devices_() const;
 
   // NVS cache for discovered inverter MACs (survive reboots)
   void save_cached_inverters_();
@@ -120,10 +130,13 @@ class SmaBluetoothHub : public Component {
 
   // Registered devices
   std::vector<SmaInverterDevice *> devices_;
+  mutable SemaphoreHandle_t device_mutex_{nullptr};
+  size_t max_devices_{10};
 
   // Discovery results (populated in GAP callback, consumed in task)
   std::vector<DiscoveredDevice> discovered_;
-  volatile bool discovery_complete_{false};
+  std::atomic<bool> discovery_complete_{false};
+  std::atomic<bool> discovery_requested_{false};
 
   // FreeRTOS handles
   StreamBufferHandle_t rx_stream_buf_{nullptr};
@@ -131,12 +144,14 @@ class SmaBluetoothHub : public Component {
   volatile TaskHandle_t bt_task_handle_{nullptr};
 
   // SPP state
-  volatile uint32_t spp_handle_{0};
+  SemaphoreHandle_t spp_mutex_{nullptr};
+  SppSession spp_session_;
+  std::atomic<uint32_t> spp_handle_{0};
   uint8_t  discovered_scn_{1};
-  volatile bool bt_connected_{false};
-  volatile bool task_error_{false};
-  volatile bool stop_task_{false};
-  volatile bool paused_{false};
+  std::atomic<bool> bt_connected_{false};
+  std::atomic<bool> task_error_{false};
+  std::atomic<bool> stop_task_{false};
+  std::atomic<bool> paused_{false};
   bool read_timeout_{false};
   bool bt_initialized_{false};
 
@@ -149,8 +164,8 @@ class SmaBluetoothHub : public Component {
   std::vector<InverterConfig> cached_inverter_configs_;  // restored from NVS
 
   // Reboot deferral: wait for a full poll cycle to complete before rebooting
-  bool reboot_pending_{false};
-  volatile bool poll_cycle_complete_{false};  // set by BT task after one full pass
+  std::atomic<bool> reboot_pending_{false};
+  std::atomic<bool> poll_cycle_complete_{false};
 
   // Singleton instance for static callbacks
   static SmaBluetoothHub *instance_;

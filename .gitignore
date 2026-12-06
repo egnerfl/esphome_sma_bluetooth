@@ -2,6 +2,7 @@
 .esphome/
 .pio/
 build/
+__pycache__/
 
 # IDE
 .vscode/

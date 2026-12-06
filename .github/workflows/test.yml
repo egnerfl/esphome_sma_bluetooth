@@ -1,0 +1,28 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run --no-project --with platformio pio test -e native
+      - run: uv run --no-project --with esphome==2026.11.2 python -m unittest discover -s test -p test_codegen.py
+
+  firmware:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        fixture: [automatic, manual, subdevices]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run --no-project --with esphome==2026.11.2 esphome compile test/configs/${{ matrix.fixture }}.yaml

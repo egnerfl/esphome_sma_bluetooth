@@ -1,0 +1,22 @@
+packages:
+  base: !include automatic.yaml
+
+sma_bluetooth:
+  discovery: false
+  inverters: !remove
+
+sensor:
+  - platform: sma_bluetooth
+    sma_bluetooth_id: sma_hub
+    mac_address: "00:80:25:AA:BB:01"
+    password: "0000"
+    phase_a:
+      active_power:
+        name: Manual AC power
+    pv1:
+      active_power:
+        name: Manual DC power
+    bt_signal_strength:
+      name: Manual signal
+    energy_production_day:
+      name: Manual daily energy

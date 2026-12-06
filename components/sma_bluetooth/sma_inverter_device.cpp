@@ -50,13 +50,15 @@ void SmaInverterDevice::set_working_password(const std::string &pw) {
 // ============================================================
 
 bool SmaInverterDevice::poll(SmaBluetoothHub *hub) {
+  if (data_mutex_ == nullptr) return false;
+  if (hub->should_stop()) return false;
+  inv_data_.data_received = 0;
   // Connect
   if (!hub->spp_connect(bt_address_)) {
     return false;
   }
 
   pkt_id_ = 1;
-  hub->bt_flush_rx();
 
   // Initialize SMA connection (retry once on failure — some inverters
   // drop the BT connection during the init handshake intermittently)
@@ -64,10 +66,9 @@ bool SmaInverterDevice::poll(SmaBluetoothHub *hub) {
   if (rc != E_OK) {
     ESP_LOGD(TAG, "[%s] init failed: %d, retrying...", mac_string_.c_str(), rc);
     hub->spp_disconnect();
-    vTaskDelay(pdMS_TO_TICKS(3000));
+    if (!hub->wait_or_stop(3000)) return false;
     if (!hub->spp_connect(bt_address_)) return false;
     pkt_id_ = 1;
-    hub->bt_flush_rx();
     rc = initialize_connection(hub);
     if (rc != E_OK) {
       ESP_LOGE(TAG, "[%s] init failed after retry: %d", mac_string_.c_str(), rc);
@@ -83,7 +84,7 @@ bool SmaInverterDevice::poll(SmaBluetoothHub *hub) {
     rc = logon(hub, password_, USERGROUP);
     if (rc == E_OK) {
       logged_on = true;
-    } else if (configured_password_) {
+    } else if (configured_password_ || rc != E_INVPASSW) {
       // Do not clear configured password on transient logon failure,
       // and do not fall back to default passwords ("0000"/"1111") which locks out the inverter.
       ESP_LOGW(TAG, "[%s] Configured password logon failed (rc=%d) - preserving password", mac_string_.c_str(), rc);
@@ -95,12 +96,14 @@ bool SmaInverterDevice::poll(SmaBluetoothHub *hub) {
       password_[0] = '\0';
       // Reconnect needed after failed logon attempt
       hub->spp_disconnect();
-      vTaskDelay(pdMS_TO_TICKS(3000));
+      if (!hub->wait_or_stop(3000)) return false;
       if (!hub->spp_connect(bt_address_)) return false;
       pkt_id_ = 1;
-      hub->bt_flush_rx();
       rc = initialize_connection(hub);
-      if (rc != E_OK) return false;
+      if (rc != E_OK) {
+        hub->spp_disconnect();
+        return false;
+      }
     }
   }
 
@@ -113,16 +116,21 @@ bool SmaInverterDevice::poll(SmaBluetoothHub *hub) {
         logged_on = true;
         break;
       }
-      ESP_LOGD(TAG, "[%s] Password '%s' failed, trying next...",
-               mac_string_.c_str(), pw.c_str());
+      if (rc != E_INVPASSW) {
+        hub->spp_disconnect();
+        return false;
+      }
+      ESP_LOGD(TAG, "[%s] Password rejected, trying next...", mac_string_.c_str());
       // Reconnect needed after failed logon
       hub->spp_disconnect();
-      vTaskDelay(pdMS_TO_TICKS(3000));
+      if (!hub->wait_or_stop(3000)) return false;
       if (!hub->spp_connect(bt_address_)) return false;
       pkt_id_ = 1;
-      hub->bt_flush_rx();
       rc = initialize_connection(hub);
-      if (rc != E_OK) return false;
+      if (rc != E_OK) {
+        hub->spp_disconnect();
+        return false;
+      }
     }
   }
 
@@ -135,22 +143,10 @@ bool SmaInverterDevice::poll(SmaBluetoothHub *hub) {
   // Query once-types (TypeLabel, SoftwareVersion)
   for (int i = 0; i < NUM_ONCE_TYPES; i++) {
     get_inverter_data(hub, ONCE_QUERY_TYPES[i]);
-    vTaskDelay(pdMS_TO_TICKS(hub->query_delay_ms()));
-  }
-
-  // Create auto-sensors after we have device info
-  // (deferred to main loop for thread safety — App.register_sensor() is not thread-safe)
-  if (!auto_sensors_created_ && !inv_data_.DeviceName.empty()) {
-    std::string prefix = name_prefix_;
-    if (prefix.empty()) {
-      // Use MAC address without colons — always available, never changes between reboots
-      // e.g. "SMA 0080251AF252" → entity_id: sma_0080251af252_voltage_l1
-      std::string mac_clean = mac_string_;
-      mac_clean.erase(std::remove(mac_clean.begin(), mac_clean.end(), ':'), mac_clean.end());
-      prefix = "SMA " + mac_clean;
+    if (!hub->wait_or_stop(hub->query_delay_ms())) {
+      hub->spp_disconnect();
+      return false;
     }
-    pending_auto_sensor_prefix_ = prefix;
-    pending_auto_sensors_ = true;
   }
 
   // BT signal strength
@@ -165,7 +161,10 @@ bool SmaInverterDevice::poll(SmaBluetoothHub *hub) {
       ESP_LOGD(TAG, "[%s] Fast query %d failed: %d", mac_string_.c_str(),
                FAST_QUERY_TYPES[i], rc);
     }
-    vTaskDelay(pdMS_TO_TICKS(hub->query_delay_ms()));
+    if (!hub->wait_or_stop(hub->query_delay_ms())) {
+      hub->spp_disconnect();
+      return false;
+    }
   }
 
   // Query slow types (status, relay, temp)
@@ -177,7 +176,10 @@ bool SmaInverterDevice::poll(SmaBluetoothHub *hub) {
       ESP_LOGD(TAG, "[%s] Slow query %d failed: %d", mac_string_.c_str(),
                SLOW_QUERY_TYPES[i], rc);
     }
-    vTaskDelay(pdMS_TO_TICKS(hub->query_delay_ms()));
+    if (!hub->wait_or_stop(hub->query_delay_ms())) {
+      hub->spp_disconnect();
+      return false;
+    }
   }
 
   // Compute derived values
@@ -198,7 +200,7 @@ bool SmaInverterDevice::poll(SmaBluetoothHub *hub) {
   }
 
   // Signal main loop
-  data_fresh_ = true;
+  queue_sample_();
   return true;
 }
 
@@ -220,7 +222,7 @@ E_RC SmaInverterDevice::initialize_connection(SmaBluetoothHub *hub) {
   load_local_bt_address_();
 
   // Step 1: Receive packet → extract NetID
-  if (get_packet(hub, inv_data_.btAddress, 2) != E_OK) {
+  if (get_packet(hub, inv_data_.btAddress, 2) != E_OK || pkt_buf_pos_ < 23) {
     ESP_LOGD(TAG, "[%s] Init step 1 failed (no announcement)", mac_string_.c_str());
     return E_INIT;
   }
@@ -243,7 +245,7 @@ E_RC SmaInverterDevice::initialize_connection(SmaBluetoothHub *hub) {
   hub->bt_send_packet(pkt_buf_, pkt_buf_pos_);
 
   // Step 3: Receive response → extract ESP BT address
-  if (get_packet(hub, inv_data_.btAddress, 5) != E_OK) {
+  if (get_packet(hub, inv_data_.btAddress, 5) != E_OK || pkt_buf_pos_ < 32) {
     ESP_LOGD(TAG, "[%s] Init step 3 failed (no NetID response)", mac_string_.c_str());
     return E_INIT;
   }
@@ -262,7 +264,7 @@ E_RC SmaInverterDevice::initialize_connection(SmaBluetoothHub *hub) {
            esp_bt_address_[2], esp_bt_address_[1], esp_bt_address_[0]);
 
   // Step 4: Query inverter identity
-  pkt_id_++;
+  pkt_id_ = (pkt_id_ + 1) & 0x7FFF;
   write_packet_header(pkt_buf_, 0x01, FFS_6);
   write_packet(pkt_buf_, 0x09, 0xA0, 0, 0xFFFF, 0xFFFFFFFF);
   write_32(pkt_buf_, 0x00000200);
@@ -273,7 +275,7 @@ E_RC SmaInverterDevice::initialize_connection(SmaBluetoothHub *hub) {
   hub->bt_send_packet(pkt_buf_, pkt_buf_pos_);
 
   if (get_packet(hub, inv_data_.btAddress, 1) != E_OK) return E_INIT;
-  if (!validate_checksum()) return E_CHKSUM;
+  if (pkt_buf_pos_ < 64 || !validate_checksum()) return E_CHKSUM;
 
   inv_data_.Serial = get_u32(pkt_buf_ + 57);
   ESP_LOGD(TAG, "[%s] Serial: %lu", mac_string_.c_str(), (unsigned long)inv_data_.Serial);
@@ -295,7 +297,7 @@ E_RC SmaInverterDevice::logon(SmaBluetoothHub *hub, const char *password, uint8_
   for (; idx < 12; idx++)
     pw[idx] = enc_char;
 
-  pkt_id_++;
+  pkt_id_ = (pkt_id_ + 1) & 0x7FFF;
   time_t now = time(nullptr);
 
   write_packet_header(pkt_buf_, 0x01, FFS_6);
@@ -312,7 +314,7 @@ E_RC SmaInverterDevice::logon(SmaBluetoothHub *hub, const char *password, uint8_
 
   E_RC rc = get_packet(hub, FFS_6, 1);
   if (rc != E_OK) return rc;
-  if (!validate_checksum()) return E_CHKSUM;
+  if (pkt_buf_pos_ < 48 || !validate_checksum()) return E_CHKSUM;
 
   uint16_t rcv_pkt_id = get_u16(pkt_buf_ + 27) & 0x7FFF;
   if (pkt_id_ == rcv_pkt_id && get_u32(pkt_buf_ + 41) == (uint32_t)now) {
@@ -324,7 +326,7 @@ E_RC SmaInverterDevice::logon(SmaBluetoothHub *hub, const char *password, uint8_
     if (status != 0) {
       ESP_LOGW(TAG, "[%s] Logon rejected: status=0x%04X (SUSyID=0x%02X Serial=%lu)",
                mac_string_.c_str(), status, inv_data_.SUSyID, (unsigned long)inv_data_.Serial);
-      return E_INVPASSW;
+      return status == 0x0100 ? E_INVPASSW : E_INVRESP;
     }
 
     ESP_LOGD(TAG, "[%s] Logon OK (SUSyID=0x%02X Serial=%lu)",
@@ -341,7 +343,7 @@ E_RC SmaInverterDevice::logon(SmaBluetoothHub *hub, const char *password, uint8_
 // ============================================================
 
 void SmaInverterDevice::logoff(SmaBluetoothHub *hub) {
-  pkt_id_++;
+  pkt_id_ = (pkt_id_ + 1) & 0x7FFF;
   write_packet_header(pkt_buf_, 0x01, FFS_6);
   write_packet(pkt_buf_, 0x08, 0xA0, 0x0300, 0xFFFF, 0xFFFFFFFF);
   write_32(pkt_buf_, 0xFFFD010E);
@@ -356,6 +358,7 @@ void SmaInverterDevice::logoff(SmaBluetoothHub *hub) {
 // ============================================================
 
 E_RC SmaInverterDevice::get_inverter_data(SmaBluetoothHub *hub, getInverterDataType type) {
+  if (hub->should_stop() || !hub->is_bt_connected()) return E_NODATA;
   uint32_t command, first, last;
 
   switch (type) {
@@ -393,6 +396,7 @@ E_RC SmaInverterDevice::get_inverter_data(SmaBluetoothHub *hub, getInverterDataT
 
   E_RC last_rc = E_NODATA;
   for (uint8_t retries = 0; retries < 2; retries++) {
+    if (hub->should_stop() || !hub->is_bt_connected()) return E_NODATA;
     last_rc = get_inverter_data_cfl(hub, command, first, last);
     if (last_rc == E_OK) return last_rc;
     if (retries == 0) {
@@ -410,7 +414,7 @@ E_RC SmaInverterDevice::get_inverter_data_cfl(SmaBluetoothHub *hub, uint32_t com
                                                 uint32_t first, uint32_t last) {
   // Build and send query packet
   do {
-    pkt_id_++;
+    pkt_id_ = (pkt_id_ + 1) & 0x7FFF;
     write_packet_header(pkt_buf_, 0x01, FFS_6);
     write_packet(pkt_buf_, 0x09, 0xA0, 0, inv_data_.SUSyID, inv_data_.Serial);
     write_32(pkt_buf_, command);
@@ -422,6 +426,8 @@ E_RC SmaInverterDevice::get_inverter_data_cfl(SmaBluetoothHub *hub, uint32_t com
 
   hub->bt_send_packet(pkt_buf_, pkt_buf_pos_);
 
+  // Bound the entire query, including unrelated and multi-packet responses.
+  const TickType_t query_start = xTaskGetTickCount();
   // Receive and parse response
   bool valid_pkt_id = false;
   uint8_t outer_attempts = 0;
@@ -433,27 +439,24 @@ E_RC SmaInverterDevice::get_inverter_data_cfl(SmaBluetoothHub *hub, uint32_t com
       return E_NODATA;
     }
 
-    uint8_t pkt_count = 0;
+    uint16_t pkt_count = 0;
+    uint16_t packets_read = 0;
     do {
-      inv_data_.status = get_packet(hub, inv_data_.btAddress, 0x0001);
+      if (++packets_read > 256) return E_INVRESP;
+      uint32_t elapsed = (xTaskGetTickCount() - query_start) * portTICK_PERIOD_MS;
+      if (hub->should_stop() || elapsed >= 30000) return E_NODATA;
+      inv_data_.status = get_packet(hub, inv_data_.btAddress, 0x0001,
+                                   std::min(uint32_t(10000), 30000 - elapsed));
       if (inv_data_.status != E_OK) {
         ESP_LOGD(TAG, "[%s] get_packet failed: %d", mac_string_.c_str(), inv_data_.status);
         return inv_data_.status;
       }
 
-      if (!validate_checksum()) {
+      if (pkt_buf_pos_ < 44 || !validate_checksum()) {
         inv_data_.status = E_CHKSUM;
         return inv_data_.status;
       }
 
-      if ((inv_data_.status = (E_RC)get_u16(pkt_buf_ + 23)) != E_OK) {
-        ESP_LOGD(TAG, "[%s] Response status error: %d (0x%04X), pkt_id=0x%04X",
-                 mac_string_.c_str(), inv_data_.status, get_u16(pkt_buf_ + 23),
-                 get_u16(pkt_buf_ + 27) & 0x7FFF);
-        return inv_data_.status;
-      }
-
-      uint8_t i_pdc = 0, i_udc = 0, i_idc = 0;
       pkt_count = get_u16(pkt_buf_ + 25);
       uint16_t rcv_pkt_id = get_u16(pkt_buf_ + 27) & 0x7FFF;
 
@@ -468,23 +471,22 @@ E_RC SmaInverterDevice::get_inverter_data_cfl(SmaBluetoothHub *hub, uint32_t com
       if (get_u16(pkt_buf_ + 15) != inv_data_.SUSyID ||
           get_u32(pkt_buf_ + 17) != inv_data_.Serial) {
         ESP_LOGD(TAG, "Wrong SUSyID/Serial in response");
+        valid_pkt_id = false;
         continue;
       }
 
       valid_pkt_id = true;
 
-      uint16_t recordsize = 4 * ((uint32_t)pkt_buf_[5] - 9) /
-                            (get_u32(pkt_buf_ + 37) - get_u32(pkt_buf_ + 33) + 1);
+      if ((inv_data_.status = (E_RC)get_u16(pkt_buf_ + 23)) != E_OK) return inv_data_.status;
+
+      size_t recordsize = inverter_record_size(pkt_buf_, pkt_buf_pos_);
       if (recordsize == 0) {
-        ESP_LOGE(TAG, "Invalid recordsize=0");
-        break;
+        ESP_LOGW(TAG, "Invalid inverter record layout");
+        return E_INVRESP;
       }
 
       // Parse records
-      for (uint16_t ii = 41; ii < pkt_buf_pos_ - 3; ii += recordsize) {
-        // A 64-bit record (recordsize 16) only needs 16 bytes. The fixed "+20"
-        // guard dropped the last 16-byte record of the energy reply (MeteringDyWhOut / EToday).
-        if (ii + (recordsize == 16 ? 16u : 20u) > pkt_buf_pos_) break;
+      for (size_t ii = 41; ii + recordsize <= pkt_buf_pos_ - 3; ii += recordsize) {
 
         uint8_t *recptr = pkt_buf_ + ii;
         uint32_t code = get_u32(recptr);
@@ -492,13 +494,17 @@ E_RC SmaInverterDevice::get_inverter_data_cfl(SmaBluetoothHub *hub, uint32_t com
         uint8_t  data_type = code >> 24;
         time_t   datetime = (time_t)get_u32(recptr + 4);
 
+        value32_ = 0;
+        value64_ = 0;
         if (recordsize == 16) {
-          value64_ = get_u64(recptr + 8);
+          uint64_t counter;
+          if (!read_counter_record(recptr, recordsize, counter)) continue;
+          value64_ = counter;
           ESP_LOGV(TAG, "[%s] rec: code=0x%08X lri=0x%04X dt=%u val64=%llu",
                    mac_string_.c_str(), code, lri, data_type,
                    (unsigned long long)value64_);
-          if (is_NaN(value64_) || is_NaN((uint64_t)value64_)) value64_ = 0;
         } else if (data_type != DT_STRING && data_type != DT_STATUS) {
+          if (recordsize < 20) return E_INVRESP;
           value32_ = get_u32(recptr + 16);
           if (is_NaN(value32_) || is_NaN((uint32_t)value32_)) value32_ = 0;
         }
@@ -554,30 +560,23 @@ E_RC SmaInverterDevice::get_inverter_data_cfl(SmaBluetoothHub *hub, uint32_t com
             inv_data_.data_received |= InverterData::DATA_FREQUENCY;
             break;
           case DcMsWatt:
-            if (i_pdc == 0) { inv_data_.Pdc1 = toW(value32_); disp_data_.Pdc1 = tokW(value32_); }
-            else if (i_pdc == 1) { inv_data_.Pdc2 = toW(value32_); disp_data_.Pdc2 = tokW(value32_); }
-            i_pdc++;
+            if (mppt_index(code) == 0) { inv_data_.Pdc1 = toW(value32_); disp_data_.Pdc1 = tokW(value32_); }
+            else if (mppt_index(code) == 1) { inv_data_.Pdc2 = toW(value32_); disp_data_.Pdc2 = tokW(value32_); }
             inv_data_.data_received |= InverterData::DATA_DC_POWER;
             break;
           case DcMsVol:
-            if (i_udc == 0) { inv_data_.Udc1 = value32_; disp_data_.Udc1 = toVolt(value32_); }
-            else if (i_udc == 1) { inv_data_.Udc2 = value32_; disp_data_.Udc2 = toVolt(value32_); }
-            i_udc++;
+            if (mppt_index(code) == 0) { inv_data_.Udc1 = value32_; disp_data_.Udc1 = toVolt(value32_); }
+            else if (mppt_index(code) == 1) { inv_data_.Udc2 = value32_; disp_data_.Udc2 = toVolt(value32_); }
             inv_data_.data_received |= InverterData::DATA_DC_VOLTAGE;
             break;
           case DcMsAmp:
-            if (i_idc == 0) { inv_data_.Idc1 = value32_; disp_data_.Idc1 = toAmp(value32_); }
-            else if (i_idc == 1) { inv_data_.Idc2 = value32_; disp_data_.Idc2 = toAmp(value32_); }
-            i_idc++;
+            if (mppt_index(code) == 0) { inv_data_.Idc1 = value32_; disp_data_.Idc1 = toAmp(value32_); }
+            else if (mppt_index(code) == 1) { inv_data_.Idc2 = value32_; disp_data_.Idc2 = toAmp(value32_); }
             inv_data_.data_received |= InverterData::DATA_DC_VOLTAGE;
             break;
           case MeteringDyWhOut:
-            inv_data_.EToday = value64_; disp_data_.EToday = tokWh(value64_);
-            inv_data_.data_received |= InverterData::DATA_ENERGY;
-            break;
           case MeteringTotWhOut:
-            inv_data_.ETotal = value64_; disp_data_.ETotal = tokWh(value64_);
-            inv_data_.data_received |= InverterData::DATA_ENERGY;
+            if (!update_energy_record(inv_data_, disp_data_, lri, recptr, recordsize)) return E_INVRESP;
             break;
           case MeteringTotOpTms:
             inv_data_.OperationTime = value64_;
@@ -600,16 +599,17 @@ E_RC SmaInverterDevice::get_inverter_data_cfl(SmaBluetoothHub *hub, uint32_t com
             break;
           }
           case NameplatePkgRev:
+            if (recordsize < 28) return E_INVRESP;
             get_version(get_u32(recptr + 24), inverter_version_);
             inv_data_.SWVersion = std::string(inverter_version_);
             break;
           case NameplateModel: {
-            uint32_t attr = get_attribute(recptr) & 0x00FFFFFF;  // strip data type byte
+            uint32_t attr = get_attribute(recptr, recordsize) & 0x00FFFFFF;
             inv_data_.DeviceType = attr;
             break;
           }
           case NameplateMainModel: {
-            uint32_t attr = get_attribute(recptr) & 0x00FFFFFF;  // strip data type byte
+            uint32_t attr = get_attribute(recptr, recordsize) & 0x00FFFFFF;
             inv_data_.DeviceClass = attr;
             break;
           }
@@ -618,13 +618,13 @@ E_RC SmaInverterDevice::get_inverter_data_cfl(SmaBluetoothHub *hub, uint32_t com
             inv_data_.data_received |= InverterData::DATA_TEMPERATURE;
             break;
           case OperationHealth: {
-            uint32_t attr = get_attribute(recptr);
+            uint32_t attr = get_attribute(recptr, recordsize);
             inv_data_.DevStatus = attr;
             inv_data_.data_received |= InverterData::DATA_STATUS;
             break;
           }
           case OperationGriSwStt: {
-            uint32_t attr = get_attribute(recptr) & 0x00FFFFFF;  // strip data type byte
+            uint32_t attr = get_attribute(recptr, recordsize) & 0x00FFFFFF;
             inv_data_.GridRelay = attr;
             inv_data_.data_received |= InverterData::DATA_STATUS;
             break;
@@ -648,101 +648,46 @@ E_RC SmaInverterDevice::get_inverter_data_cfl(SmaBluetoothHub *hub, uint32_t com
 // ============================================================
 
 E_RC SmaInverterDevice::get_packet(SmaBluetoothHub *hub, const uint8_t exp_addr[6],
-                                    int wait4_command) {
-  int index = 0;
+                                    int wait4_command, uint32_t timeout_ms) {
+  size_t index = 0;
   bool has_l2 = false;
-  E_RC rc = E_OK;
-  L1Hdr *hdr = (L1Hdr *)rd_buf_;
+  bool escaped = false;
+  pkt_buf_pos_ = 0;
+  const TickType_t start = xTaskGetTickCount();
+  auto read_byte = [&](uint8_t &value) {
+    uint32_t elapsed = (xTaskGetTickCount() - start) * portTICK_PERIOD_MS;
+    if (elapsed >= timeout_ms) return false;
+    value = hub->bt_get_byte(timeout_ms - elapsed);
+    return !hub->bt_read_timeout();
+  };
 
-  do {
-    // Read L1 header (18 bytes)
-    uint8_t cnt = 0;
-    for (cnt = 0; cnt < 18; cnt++) {
-      rd_buf_[cnt] = hub->bt_get_byte(10000);
-      if (hub->bt_read_timeout()) break;
-    }
-
-    if (cnt < 18) return E_NODATA;
-
-    // Validate L1 checksum
-    if (!((rd_buf_[0] ^ rd_buf_[1] ^ rd_buf_[2]) == rd_buf_[3])) {
-      ESP_LOGD(TAG, "Wrong L1 CRC");
+  while (true) {
+    size_t length = 0;
+    E_RC rc = read_l1_frame(read_byte, rd_buf_, sizeof(rd_buf_), length);
+    if (rc != E_OK) {
       hub->bt_flush_rx();
-      rc = E_RETRY;
-      continue;
+      return rc;
     }
-
-    if (hdr->pkLength > sizeof(L1Hdr)) {
-      if (hdr->pkLength > COMMBUFSIZE) {
-        ESP_LOGE(TAG, "pkLength too large: %d", hdr->pkLength);
+    if (!is_valid_sender(exp_addr, rd_buf_ + 4)) continue;
+    if (!has_l2 && length >= sizeof(L1Hdr) + 5 && rd_buf_[18] == 0x7E &&
+        get_u32(rd_buf_ + 19) == BTH_L2SIGNATURE) {
+      has_l2 = true;
+    }
+    if (has_l2) {
+      rc = append_l2_payload(rd_buf_ + sizeof(L1Hdr), length - sizeof(L1Hdr),
+                             pkt_buf_, sizeof(pkt_buf_), index, escaped);
+      if (rc != E_OK) {
         hub->bt_flush_rx();
-        rc = E_RETRY;
-        continue;
+        return rc;
       }
-
-      // Read remaining bytes
-      for (cnt = 18; cnt < hdr->pkLength; cnt++) {
-        rd_buf_[cnt] = hub->bt_get_byte(10000);
-        if (hub->bt_read_timeout()) break;
-      }
-
-      if (!is_valid_sender(exp_addr, hdr->SourceAddr)) {
-        rc = E_RETRY;
-        continue;
-      }
-
-      rc = E_OK;
-
-      if (!has_l2 && rd_buf_[18] == 0x7E &&
-          get_u32(rd_buf_ + 19) == BTH_L2SIGNATURE) {
-        has_l2 = true;
-      }
-
-      if (has_l2) {
-        // Unescape L2 payload
-        bool esc_next = false;
-        for (int i = sizeof(L1Hdr); i < hdr->pkLength; i++) {
-          pkt_buf_[index] = rd_buf_[i];
-          if (esc_next) {
-            pkt_buf_[index] ^= 0x20;
-            esc_next = false;
-            index++;
-          } else {
-            if (pkt_buf_[index] == 0x7D)
-              esc_next = true;
-            else
-              index++;
-          }
-          if (index >= MAX_PCKT_BUF_SIZE) {
-            ESP_LOGE(TAG, "pkt_buf overflow");
-            rc = E_RETRY;
-            break;
-          }
-        }
-        pkt_buf_pos_ = index;
-      } else {
-        memcpy(pkt_buf_, rd_buf_, cnt);
-        pkt_buf_pos_ = cnt;
-      }
+      pkt_buf_pos_ = index;
     } else {
-      // L1-only packet
-      if (!is_valid_sender(exp_addr, hdr->SourceAddr)) {
-        rc = E_RETRY;
-        continue;
-      }
-      rc = E_OK;
-      memcpy(pkt_buf_, rd_buf_, sizeof(L1Hdr));
-      pkt_buf_pos_ = sizeof(L1Hdr);
+      memcpy(pkt_buf_, rd_buf_, length);
+      pkt_buf_pos_ = length;
     }
-
-    if (rd_buf_[0] != 0x7E) {
-      hub->bt_flush_rx();
-    }
-
-  } while (((hdr->command != wait4_command) || (rc == E_RETRY)) &&
-           (0xFF != wait4_command));
-
-  return rc;
+    if (get_u16(rd_buf_ + 16) == wait4_command || wait4_command == 0xFF)
+      return escaped ? E_INVRESP : E_OK;
+  }
 }
 
 // ============================================================
@@ -755,8 +700,8 @@ bool SmaInverterDevice::get_bt_signal_strength(SmaBluetoothHub *hub) {
   write_byte(pkt_buf_, 0x00);
   write_packet_length(pkt_buf_);
   hub->bt_send_packet(pkt_buf_, pkt_buf_pos_);
-  get_packet(hub, inv_data_.btAddress, 4);
-  disp_data_.BTSigStrength = ((float)rd_buf_[22] * 100.0f / 255.0f);
+  if (get_packet(hub, inv_data_.btAddress, 4) != E_OK || pkt_buf_pos_ < 23) return false;
+  disp_data_.BTSigStrength = ((float)pkt_buf_[22] * 100.0f / 255.0f);
   return true;
 }
 
@@ -839,6 +784,7 @@ void SmaInverterDevice::write_array(uint8_t *buf, const uint8_t bytes[], int cou
 // ============================================================
 
 bool SmaInverterDevice::validate_checksum() {
+  if (pkt_buf_pos_ < 4 || pkt_buf_[0] != 0x7E || pkt_buf_[pkt_buf_pos_ - 1] != 0x7E) return false;
   uint16_t fcs = 0xFFFF;
   for (int i = 1; i <= pkt_buf_pos_ - 4; i++) {
     fcs = (fcs >> 8) ^ FCS_TABLE[(fcs ^ pkt_buf_[i]) & 0xFF];
@@ -924,41 +870,80 @@ void SmaInverterDevice::publish_sensor(binary_sensor::BinarySensor *s, bool v) {
 }
 #endif
 
-bool SmaInverterDevice::publish_sensors() {
-  // Create auto-sensors on main loop if BT task flagged it
-  bool sensors_created = false;
-  if (pending_auto_sensors_) {
-    pending_auto_sensors_ = false;
-    create_auto_sensors(pending_auto_sensor_prefix_);
-    sensors_created = true;
-  }
-
-  // Compute EToday from ETotal delta if inverter doesn't report MeteringDyWhOut
-  if (inv_data_.ETotal > 0) {
-    if (inv_data_.EToday > 0) {
-      // Inverter reports daily energy natively
-      publish_sensor(today_production_, disp_data_.EToday);
-    } else {
-      // Compute from ETotal baseline — reset at midnight
-      time_t now = time(nullptr);
-      struct tm tm_now;
-      localtime_r(&now, &tm_now);
-      uint8_t today = (now > 86400) ? tm_now.tm_mday : 0;  // 0 if time not synced yet
-
-      if (today > 0 && today != etotal_baseline_day_) {
-        // New day (or first run) — set baseline
-        etotal_baseline_ = inv_data_.ETotal;
-        etotal_baseline_day_ = today;
-        ESP_LOGD(TAG, "[%s] EToday baseline reset: ETotal=%llu Wh (day=%u)",
-                 mac_string_.c_str(), (unsigned long long)etotal_baseline_, today);
-      }
-      if (etotal_baseline_ > 0 && inv_data_.ETotal >= etotal_baseline_) {
-        float e_today_kwh = (float)(inv_data_.ETotal - etotal_baseline_) / 1000.0f;
-        publish_sensor(today_production_, e_today_kwh);
-      }
+void SmaInverterDevice::queue_sample_() {
+  xSemaphoreTake(data_mutex_, portMAX_DELAY);
+  sample_data_ = inv_data_;
+  sample_display_ = disp_data_;
+  if (!auto_sensors_created_ && !inv_data_.DeviceName.empty()) {
+    pending_auto_sensor_prefix_ = name_prefix_;
+    if (pending_auto_sensor_prefix_.empty()) {
+      std::string mac_clean = mac_string_;
+      mac_clean.erase(std::remove(mac_clean.begin(), mac_clean.end(), ':'), mac_clean.end());
+      pending_auto_sensor_prefix_ = "SMA " + mac_clean;
     }
   }
-  publish_sensor(total_energy_production_, disp_data_.ETotal);
+  data_fresh_ = true;
+  unavailable_pending_ = false;
+  xSemaphoreGive(data_mutex_);
+}
+
+bool SmaInverterDevice::publish_sensors() {
+  if (data_mutex_ == nullptr) return false;
+  InverterData data;
+  DisplayData display;
+  std::string prefix;
+  xSemaphoreTake(data_mutex_, portMAX_DELAY);
+  if (!data_fresh_ && !unavailable_pending_) {
+    xSemaphoreGive(data_mutex_);
+    return false;
+  }
+  bool unavailable = unavailable_pending_;
+  if (!unavailable) {
+    data = sample_data_;
+    display = sample_display_;
+    prefix.swap(pending_auto_sensor_prefix_);
+  }
+  data_fresh_ = false;
+  unavailable_pending_ = false;
+  xSemaphoreGive(data_mutex_);
+
+  if (unavailable) {
+    for (auto &phase : phases_) publish_sensor(phase.active_power, 0.0f);
+    for (auto &pv : pvs_) publish_sensor(pv.active_power, 0.0f);
+    publish_sensor(total_ac_power_, 0.0f);
+    return false;
+  }
+  bool sensors_created = !prefix.empty() && !auto_sensors_created_;
+  if (sensors_created) create_auto_sensors(prefix);
+  publish_sample_(data, display);
+  return sensors_created;
+}
+
+void SmaInverterDevice::publish_sample_(const InverterData &inv_data_, const DisplayData &disp_data_) {
+
+  // Compute EToday from ETotal delta if inverter doesn't report MeteringDyWhOut
+  if (inv_data_.has_energy_today) {
+    // A native daily zero is valid; use the fallback only if never reported.
+    publish_sensor(today_production_, disp_data_.EToday);
+  } else if (inv_data_.has_total_energy) {
+    // Compute from ETotal baseline — reset at midnight
+    time_t now = time(nullptr);
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    uint8_t today = (now > MIN_VALID_TIME) ? tm_now.tm_mday : 0;
+
+    if (today > 0 && today != etotal_baseline_day_) {
+      etotal_baseline_ = inv_data_.ETotal;
+      etotal_baseline_day_ = today;
+      ESP_LOGD(TAG, "[%s] EToday baseline reset: ETotal=%llu Wh (day=%u)",
+               mac_string_.c_str(), (unsigned long long)etotal_baseline_, today);
+    }
+    if (etotal_baseline_day_ > 0 && inv_data_.ETotal >= etotal_baseline_) {
+      float e_today_kwh = (float)(inv_data_.ETotal - etotal_baseline_) / 1000.0f;
+      publish_sensor(today_production_, e_today_kwh);
+    }
+  }
+  if (inv_data_.has_total_energy) publish_sensor(total_energy_production_, disp_data_.ETotal);
   publish_sensor(grid_frequency_sensor_, disp_data_.GridFreq);
 
   publish_sensor(pvs_[0].voltage, disp_data_.Udc1);
@@ -1020,22 +1005,14 @@ bool SmaInverterDevice::publish_sensors() {
     publish_sensor(grid_relay_, inv_data_.GridRelay == 51);
   }
 #endif
-  return sensors_created;
 }
 
 void SmaInverterDevice::publish_unavailable() {
-  // Zero out power sensors when inverter is unreachable.
-  // Energy sensors (kWh) are intentionally left unchanged.
-  for (int i = 0; i < 3; i++) {
-    if (phases_[i].active_power != nullptr)
-      phases_[i].active_power->publish_state(0.0f);
-  }
-  for (int i = 0; i < 2; i++) {
-    if (pvs_[i].active_power != nullptr)
-      pvs_[i].active_power->publish_state(0.0f);
-  }
-  if (total_ac_power_ != nullptr)
-    total_ac_power_->publish_state(0.0f);
+  if (data_mutex_ == nullptr) return;
+  xSemaphoreTake(data_mutex_, portMAX_DELAY);
+  data_fresh_ = false;
+  unavailable_pending_ = true;
+  xSemaphoreGive(data_mutex_);
 }
 
 // ============================================================
@@ -1066,7 +1043,7 @@ void SmaInverterDevice::create_auto_sensors(const std::string &prefix) {
   uint32_t freq_fields = sma_entity_fields(SMA_DC_IDX_FREQUENCY, SMA_UOM_IDX_HZ, SMA_ICON_IDX_SINE);
   uint32_t energy_fields = sma_entity_fields(SMA_DC_IDX_ENERGY, SMA_UOM_IDX_KWH, SMA_ICON_IDX_SOLAR);
   uint32_t temp_fields = sma_entity_fields(SMA_DC_IDX_TEMPERATURE, SMA_UOM_IDX_C, SMA_ICON_IDX_THERMO);
-  uint32_t signal_fields = sma_entity_fields(SMA_DC_IDX_SIGNAL_STRENGTH, SMA_UOM_IDX_PERCENT, SMA_ICON_IDX_BT);
+  uint32_t signal_fields = sma_entity_fields(0, SMA_UOM_IDX_PERCENT, SMA_ICON_IDX_BT);
   uint32_t duration_fields = sma_entity_fields(SMA_DC_IDX_DURATION, SMA_UOM_IDX_H, SMA_ICON_IDX_TIMER);
   // entity_category = 2 (diagnostic) in bits 26-27
   uint32_t diag_fields = sma_entity_fields(0, 0, 0, 2);

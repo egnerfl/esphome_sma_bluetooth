@@ -1,0 +1,36 @@
+esphome:
+  name: sma-regression
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+external_components:
+  - source:
+      type: local
+      path: ../../components
+    components: [sma_bluetooth]
+
+logger:
+  baud_rate: 0
+
+api:
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: regression-test
+  password: regression-test
+
+time:
+  - platform: sntp
+
+sma_bluetooth:
+  id: sma_hub
+  max_devices: 3
+  inverters:
+    - mac_address: "00:80:25:AA:BB:01"
+    - mac_address: "00:80:25:AA:BB:02"
+    - mac_address: "00:80:25:AA:BB:03"

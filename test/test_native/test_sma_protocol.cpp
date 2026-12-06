@@ -5,6 +5,7 @@
 
 #include <unity.h>
 #include <cstring>
+#include <vector>
 
 // Provide stubs for types used in the header but not needed for protocol tests
 namespace esphome {
@@ -14,6 +15,7 @@ namespace binary_sensor { class BinarySensor {}; }
 }  // namespace esphome
 
 #include "sma_protocol.h"
+#include "sma_connection.h"
 
 using namespace esphome::sma_bluetooth;
 
@@ -219,6 +221,369 @@ void test_l1hdr_size() {
     TEST_ASSERT_EQUAL(18, sizeof(L1Hdr));
 }
 
+static void put_u32(uint8_t *out, uint32_t value) {
+    for (int i = 0; i < 4; ++i) out[i] = value >> (8 * i);
+}
+
+static void put_u64(uint8_t *out, uint64_t value) {
+    for (int i = 0; i < 8; ++i) out[i] = value >> (8 * i);
+}
+
+static std::vector<uint8_t> l1_frame(size_t length) {
+    std::vector<uint8_t> frame(length);
+    for (size_t i = 0; i < length; ++i) frame[i] = i * 37;
+    frame[0] = 0x7E;
+    frame[1] = length & 0xFF;
+    frame[2] = length >> 8;
+    frame[3] = frame[0] ^ frame[1] ^ frame[2];
+    return frame;
+}
+
+static E_RC receive_frame(const std::vector<uint8_t> &input, uint8_t *output,
+                          size_t capacity, size_t &length, size_t &consumed,
+                          size_t cancel_after = SIZE_MAX) {
+    consumed = 0;
+    return read_l1_frame([&](uint8_t &byte) {
+        if (consumed >= input.size() || consumed >= cancel_after) return false;
+        byte = input[consumed++];
+        return true;
+    }, output, capacity, length);
+}
+
+void test_l1_large_frames_and_capacity_boundary() {
+    for (size_t size : {18u, 255u, 256u, 257u, 1024u, 2048u}) {
+        auto frame = l1_frame(size);
+        uint8_t guarded[COMMBUFSIZE + 2];
+        memset(guarded, 0xA5, sizeof(guarded));
+        size_t length = 0, consumed = 0;
+        TEST_ASSERT_EQUAL(E_OK, receive_frame(frame, guarded + 1, COMMBUFSIZE, length, consumed));
+        TEST_ASSERT_EQUAL(size, length);
+        TEST_ASSERT_EQUAL(size, consumed);
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(frame.data(), guarded + 1, size);
+        TEST_ASSERT_EQUAL_HEX8(0xA5, guarded[0]);
+        TEST_ASSERT_EQUAL_HEX8(0xA5, guarded[COMMBUFSIZE + 1]);
+    }
+}
+
+void test_l1_requires_eighteenth_header_byte() {
+    auto frame = l1_frame(18);
+    frame[17] = 0xA1;
+    uint8_t out[18]{};
+    size_t length, consumed;
+    TEST_ASSERT_EQUAL(E_OK, receive_frame(frame, out, sizeof(out), length, consumed));
+    TEST_ASSERT_EQUAL_HEX16(0xA150, get_u16(out + 16));
+    frame.pop_back();
+    TEST_ASSERT_EQUAL(E_NODATA, receive_frame(frame, out, sizeof(out), length, consumed));
+    TEST_ASSERT_EQUAL(0, length);
+}
+
+void test_l1_rejects_invalid_declared_lengths() {
+    uint8_t out[COMMBUFSIZE]{};
+    for (size_t declared : {0u, 17u, 2049u, 65535u}) {
+        auto frame = l1_frame(18);
+        frame[1] = declared & 0xFF;
+        frame[2] = declared >> 8;
+        frame[3] = frame[0] ^ frame[1] ^ frame[2];
+        size_t length = 999, consumed;
+        TEST_ASSERT_EQUAL(E_INVRESP, receive_frame(frame, out, sizeof(out), length, consumed));
+        TEST_ASSERT_EQUAL(0, length);
+        TEST_ASSERT_EQUAL(18, consumed);
+    }
+}
+
+void test_l1_rejects_invalid_start_and_checksum() {
+    auto frame = l1_frame(18);
+    uint8_t out[18]{};
+    size_t length, consumed;
+    frame[0] = 0x00;
+    TEST_ASSERT_EQUAL(E_INVRESP, receive_frame(frame, out, sizeof(out), length, consumed));
+    frame = l1_frame(18);
+    frame[3] ^= 1;
+    TEST_ASSERT_EQUAL(E_CHKSUM, receive_frame(frame, out, sizeof(out), length, consumed));
+}
+
+void test_l1_truncation_and_cancellation() {
+    auto frame = l1_frame(512);
+    uint8_t out[512]{};
+    for (size_t cutoff : {0u, 1u, 17u, 18u, 256u, 511u}) {
+        size_t length = 999, consumed;
+        TEST_ASSERT_EQUAL(E_NODATA, receive_frame(frame, out, sizeof(out), length, consumed, cutoff));
+        TEST_ASSERT_EQUAL(cutoff, consumed);
+        TEST_ASSERT_EQUAL(0, length);
+        auto truncated = frame;
+        truncated.resize(cutoff);
+        TEST_ASSERT_EQUAL(E_NODATA, receive_frame(truncated, out, sizeof(out), length, consumed));
+        TEST_ASSERT_EQUAL(0, length);
+    }
+}
+
+void test_l1_small_destination_does_not_consume_or_write() {
+    auto frame = l1_frame(18);
+    uint8_t out[17];
+    memset(out, 0xA5, sizeof(out));
+    size_t length = 999, consumed;
+    TEST_ASSERT_EQUAL(E_OVERFLOW, receive_frame(frame, out, sizeof(out), length, consumed));
+    TEST_ASSERT_EQUAL(0, consumed);
+    TEST_ASSERT_EQUAL(0, length);
+    for (auto byte : out) TEST_ASSERT_EQUAL_HEX8(0xA5, byte);
+}
+
+void test_l2_escaping_across_fragment_boundaries() {
+    const uint8_t wire[] = {0x7E, 0x7D, 0x5E, 0x7D, 0x5D, 0x7D, 0x31, 0x7D, 0x32, 0x7D, 0x33, 0x7E};
+    const uint8_t expected[] = {0x7E, 0x7E, 0x7D, 0x11, 0x12, 0x13, 0x7E};
+    for (size_t split = 0; split <= sizeof(wire); ++split) {
+        uint8_t out[sizeof(expected)]{};
+        size_t position = 0;
+        bool escaped = false;
+        TEST_ASSERT_EQUAL(E_OK, append_l2_payload(wire, split, out, sizeof(out), position, escaped));
+        TEST_ASSERT_EQUAL(E_OK, append_l2_payload(wire + split, sizeof(wire) - split, out, sizeof(out), position, escaped));
+        TEST_ASSERT_FALSE(escaped);
+        TEST_ASSERT_EQUAL(sizeof(expected), position);
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, out, sizeof(expected));
+    }
+}
+
+void test_l2_overflow_preserves_guard() {
+    const uint8_t wire[] = {0x01, 0x02, 0x7D, 0x5E};
+    uint8_t out[] = {0xA5, 0xA5, 0xA5, 0xA5};
+    size_t position = 0;
+    bool escaped = false;
+    TEST_ASSERT_EQUAL(E_OVERFLOW, append_l2_payload(wire, sizeof(wire), out + 1, 2, position, escaped));
+    TEST_ASSERT_EQUAL(2, position);
+    TEST_ASSERT_EQUAL_HEX8(0xA5, out[0]);
+    TEST_ASSERT_EQUAL_HEX8(0xA5, out[3]);
+}
+
+void test_l2_dangling_escape_is_carried_to_next_fragment() {
+    const uint8_t escape = 0x7D, escaped_value = 0x5E;
+    uint8_t out[1]{};
+    size_t position = 0;
+    bool escaped = false;
+    TEST_ASSERT_EQUAL(E_OK, append_l2_payload(&escape, 1, out, 1, position, escaped));
+    TEST_ASSERT_TRUE(escaped);
+    TEST_ASSERT_EQUAL(0, position);
+    TEST_ASSERT_EQUAL(E_OK, append_l2_payload(&escaped_value, 1, out, 1, position, escaped));
+    TEST_ASSERT_FALSE(escaped);
+    TEST_ASSERT_EQUAL_HEX8(0x7E, out[0]);
+}
+
+static std::vector<uint8_t> energy_reply() {
+    std::vector<uint8_t> packet(76, 0); // 41-byte header, two 16-byte records, 3-byte trailer
+    packet[5] = 17;
+    put_u32(packet.data() + 33, 0);
+    put_u32(packet.data() + 37, 1);
+    put_u32(packet.data() + 41, uint32_t(MeteringTotWhOut) << 8);
+    put_u64(packet.data() + 49, 123456789);
+    put_u32(packet.data() + 57, uint32_t(MeteringDyWhOut) << 8);
+    put_u64(packet.data() + 65, 12345);
+    return packet;
+}
+
+void test_energy_reply_includes_final_sixteen_byte_record() {
+    const auto packet = energy_reply();
+    const auto size = inverter_record_size(packet.data(), packet.size());
+    TEST_ASSERT_EQUAL(16, size);
+    InverterData data{};
+    DisplayData display{};
+    for (size_t offset : {41u, 57u}) {
+        auto record = packet.data() + offset;
+        TEST_ASSERT_TRUE(update_energy_record(data, display, (get_u32(record) >> 8) & 0xFFFF, record, size));
+    }
+    TEST_ASSERT_TRUE(data.has_energy_today);
+    TEST_ASSERT_TRUE(data.has_total_energy);
+    TEST_ASSERT_EQUAL_UINT64(12345, data.EToday);
+    TEST_ASSERT_EQUAL_UINT64(123456789, data.ETotal);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 12.345f, display.EToday);
+}
+
+void test_record_layout_rejects_truncation_and_trailing_bytes() {
+    const auto packet = energy_reply();
+    for (size_t length = 0; length < packet.size(); ++length)
+        TEST_ASSERT_EQUAL(0, inverter_record_size(packet.data(), length));
+    auto extra = packet;
+    extra.push_back(0);
+    TEST_ASSERT_EQUAL(0, inverter_record_size(extra.data(), extra.size()));
+    extra.resize(packet.size() + 16);
+    TEST_ASSERT_EQUAL(0, inverter_record_size(extra.data(), extra.size()));
+}
+
+void test_record_layout_rejects_invalid_ranges_and_word_counts() {
+    auto packet = energy_reply();
+    packet[5] = 8;
+    TEST_ASSERT_EQUAL(0, inverter_record_size(packet.data(), packet.size()));
+    packet = energy_reply();
+    put_u32(packet.data() + 33, 2);
+    TEST_ASSERT_EQUAL(0, inverter_record_size(packet.data(), packet.size()));
+    packet = energy_reply();
+    put_u32(packet.data() + 37, UINT32_MAX);
+    TEST_ASSERT_EQUAL(0, inverter_record_size(packet.data(), packet.size()));
+    packet = energy_reply();
+    put_u32(packet.data() + 37, 2); // 32 bytes cannot contain three equal records
+    TEST_ASSERT_EQUAL(0, inverter_record_size(packet.data(), packet.size()));
+}
+
+void test_counter_nan_and_short_records_preserve_previous_value() {
+    uint8_t record[16]{};
+    uint64_t value = 4567;
+    for (uint64_t missing : {uint64_t(NaN_S64), uint64_t(NaN_U64)}) {
+        put_u64(record + 8, missing);
+        TEST_ASSERT_FALSE(read_counter_record(record, sizeof(record), value));
+        TEST_ASSERT_EQUAL_UINT64(4567, value);
+    }
+    for (size_t length = 0; length < sizeof(record); ++length) {
+        TEST_ASSERT_FALSE(read_counter_record(record, length, value));
+        TEST_ASSERT_EQUAL_UINT64(4567, value);
+    }
+    put_u64(record + 8, 0);
+    TEST_ASSERT_TRUE(read_counter_record(record, sizeof(record), value));
+    TEST_ASSERT_EQUAL_UINT64(0, value);
+}
+
+void test_energy_invalid_startup_then_valid_then_invalid_retains_reading() {
+    InverterData data{};
+    DisplayData display{};
+    uint8_t record[16]{};
+    put_u64(record + 8, NaN_U64);
+    TEST_ASSERT_FALSE(update_energy_record(data, display, MeteringTotWhOut, record, sizeof(record)));
+    TEST_ASSERT_FALSE(data.has_total_energy);
+    TEST_ASSERT_FALSE(data.has_energy_today);
+    TEST_ASSERT_EQUAL(0, data.data_received & InverterData::DATA_ENERGY);
+    put_u64(record + 8, 7654321);
+    TEST_ASSERT_TRUE(update_energy_record(data, display, MeteringTotWhOut, record, sizeof(record)));
+    TEST_ASSERT_TRUE(data.has_total_energy);
+    TEST_ASSERT_FALSE(data.has_energy_today);
+    const auto previous_display = display.ETotal;
+    for (uint64_t missing : {uint64_t(NaN_S64), uint64_t(NaN_U64)}) {
+        put_u64(record + 8, missing);
+        TEST_ASSERT_FALSE(update_energy_record(data, display, MeteringTotWhOut, record, sizeof(record)));
+        TEST_ASSERT_TRUE(data.has_total_energy);
+        TEST_ASSERT_EQUAL_UINT64(7654321, data.ETotal);
+        TEST_ASSERT_EQUAL_FLOAT(previous_display, display.ETotal);
+    }
+}
+
+void test_energy_daily_zero_is_valid_independently_of_total() {
+    InverterData data{};
+    DisplayData display{};
+    uint8_t record[16]{};
+    TEST_ASSERT_TRUE(update_energy_record(data, display, MeteringDyWhOut, record, sizeof(record)));
+    TEST_ASSERT_TRUE(data.has_energy_today);
+    TEST_ASSERT_FALSE(data.has_total_energy);
+    TEST_ASSERT_EQUAL_UINT64(0, data.EToday);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, display.EToday);
+    TEST_ASSERT_NOT_EQUAL(0, data.data_received & InverterData::DATA_ENERGY);
+    TEST_ASSERT_FALSE(update_energy_record(data, display, 0xFFFF, record, sizeof(record)));
+}
+
+void test_mppt_channels_follow_record_ids_not_arrival_order() {
+    TEST_ASSERT_EQUAL(1, mppt_index(0x00251E02));
+    TEST_ASSERT_EQUAL(0, mppt_index(0x00251E01));
+    TEST_ASSERT_EQUAL(1, mppt_index(0x00451F02));
+    TEST_ASSERT_EQUAL(0, mppt_index(0x00452101));
+    TEST_ASSERT_EQUAL(-1, mppt_index(0x00251E00));
+    TEST_ASSERT_EQUAL(-1, mppt_index(0x00251E03));
+    TEST_ASSERT_EQUAL(-1, mppt_index(0x00251EFF));
+}
+
+void test_status_attribute_selects_active_value_and_obeys_terminator() {
+    uint8_t record[24]{};
+    put_u32(record, uint32_t(DT_STATUS) << 24);
+    put_u32(record + 8, 311);
+    put_u32(record + 12, 0x01000033);
+    TEST_ASSERT_EQUAL(51, get_attribute(record, sizeof(record)));
+    TEST_ASSERT_EQUAL(0, get_attribute(record, 11));
+    TEST_ASSERT_EQUAL(0, get_attribute(record, 15));
+    put_u32(record + 8, 0x00FFFFFE);
+    TEST_ASSERT_EQUAL(0, get_attribute(record, sizeof(record)));
+}
+
+static const uint8_t PEER_A[6] = {0, 0x80, 0x25, 1, 2, 3};
+static const uint8_t PEER_B[6] = {0, 0x80, 0x25, 4, 5, 6};
+
+static void start_open(SppSession &session, const uint8_t peer[6]) {
+    TEST_ASSERT_TRUE(session.begin_discovery(peer));
+    TEST_ASSERT_TRUE(session.finish_discovery());
+    TEST_ASSERT_TRUE(session.begin_open());
+}
+
+void test_spp_success_and_failed_open_allow_next_peer() {
+    SppSession session;
+    TEST_ASSERT_FALSE(session.begin_open());
+    start_open(session, PEER_A);
+    TEST_ASSERT_FALSE(session.finish_open(false, PEER_A, false));
+    start_open(session, PEER_B);
+    TEST_ASSERT_TRUE(session.finish_open(true, PEER_B, false));
+    TEST_ASSERT_FALSE(session.finish_open(true, PEER_B, false));
+}
+
+void test_spp_cancelled_discovery_waits_for_callback() {
+    SppSession session;
+    TEST_ASSERT_TRUE(session.begin_discovery(PEER_A));
+    TEST_ASSERT_FALSE(session.begin_discovery(PEER_B));
+    TEST_ASSERT_FALSE(session.begin_open());
+    session.cancel();
+    TEST_ASSERT_FALSE(session.begin_discovery(PEER_B));
+    TEST_ASSERT_FALSE(session.finish_discovery());
+    TEST_ASSERT_FALSE(session.begin_open());
+    start_open(session, PEER_B);
+    TEST_ASSERT_TRUE(session.finish_open(true, PEER_B, false));
+}
+
+void test_spp_cancelled_open_rejects_late_success() {
+    SppSession session;
+    start_open(session, PEER_A);
+    TEST_ASSERT_FALSE(session.begin_discovery(PEER_B));
+    TEST_ASSERT_FALSE(session.begin_open());
+    session.cancel();
+    TEST_ASSERT_FALSE(session.begin_discovery(PEER_B));
+    TEST_ASSERT_FALSE(session.finish_open(true, PEER_A, false));
+    start_open(session, PEER_B);
+    TEST_ASSERT_TRUE(session.finish_open(true, PEER_B, false));
+}
+
+void test_spp_rejects_wrong_peer_and_stop_during_open() {
+    SppSession session;
+    start_open(session, PEER_A);
+    TEST_ASSERT_FALSE(session.finish_open(true, PEER_B, false));
+    start_open(session, PEER_A);
+    TEST_ASSERT_FALSE(session.finish_open(true, PEER_A, true));
+    start_open(session, PEER_B);
+    TEST_ASSERT_TRUE(session.finish_open(true, PEER_B, false));
+}
+
+void test_spp_client_init_failure_releases_pending_open() {
+    SppSession session;
+    start_open(session, PEER_A);
+    TEST_ASSERT_TRUE(session.client_initialized(false, 0));
+    start_open(session, PEER_B);
+    TEST_ASSERT_TRUE(session.finish_open(true, PEER_B, false));
+}
+
+void test_spp_close_without_open_releases_matching_pending_handle() {
+    SppSession session;
+    start_open(session, PEER_A);
+    TEST_ASSERT_FALSE(session.client_initialized(true, 42));
+    TEST_ASSERT_FALSE(session.close_pending(0));
+    TEST_ASSERT_FALSE(session.close_pending(43));
+    TEST_ASSERT_FALSE(session.begin_discovery(PEER_B));
+    TEST_ASSERT_TRUE(session.close_pending(42));
+    start_open(session, PEER_B);
+    TEST_ASSERT_FALSE(session.client_initialized(true, 43));
+    TEST_ASSERT_FALSE(session.close_pending(42));
+    TEST_ASSERT_TRUE(session.finish_open(true, PEER_B, false));
+}
+
+void test_spp_cancel_before_pending_close_allows_later_retry() {
+    SppSession session;
+    start_open(session, PEER_A);
+    TEST_ASSERT_FALSE(session.client_initialized(true, 42));
+    session.cancel();
+    TEST_ASSERT_FALSE(session.begin_discovery(PEER_B));
+    TEST_ASSERT_TRUE(session.close_pending(42));
+    start_open(session, PEER_B);
+    TEST_ASSERT_TRUE(session.finish_open(true, PEER_B, false));
+}
+
 // ============================================================
 //  Main
 // ============================================================
@@ -272,6 +637,30 @@ int main(int argc, char **argv) {
 
     // Struct layout
     RUN_TEST(test_l1hdr_size);
+    RUN_TEST(test_l1_large_frames_and_capacity_boundary);
+    RUN_TEST(test_l1_requires_eighteenth_header_byte);
+    RUN_TEST(test_l1_rejects_invalid_declared_lengths);
+    RUN_TEST(test_l1_rejects_invalid_start_and_checksum);
+    RUN_TEST(test_l1_truncation_and_cancellation);
+    RUN_TEST(test_l1_small_destination_does_not_consume_or_write);
+    RUN_TEST(test_l2_escaping_across_fragment_boundaries);
+    RUN_TEST(test_l2_overflow_preserves_guard);
+    RUN_TEST(test_l2_dangling_escape_is_carried_to_next_fragment);
+    RUN_TEST(test_energy_reply_includes_final_sixteen_byte_record);
+    RUN_TEST(test_record_layout_rejects_truncation_and_trailing_bytes);
+    RUN_TEST(test_record_layout_rejects_invalid_ranges_and_word_counts);
+    RUN_TEST(test_counter_nan_and_short_records_preserve_previous_value);
+    RUN_TEST(test_energy_invalid_startup_then_valid_then_invalid_retains_reading);
+    RUN_TEST(test_energy_daily_zero_is_valid_independently_of_total);
+    RUN_TEST(test_mppt_channels_follow_record_ids_not_arrival_order);
+    RUN_TEST(test_status_attribute_selects_active_value_and_obeys_terminator);
+    RUN_TEST(test_spp_success_and_failed_open_allow_next_peer);
+    RUN_TEST(test_spp_cancelled_discovery_waits_for_callback);
+    RUN_TEST(test_spp_cancelled_open_rejects_late_success);
+    RUN_TEST(test_spp_rejects_wrong_peer_and_stop_during_open);
+    RUN_TEST(test_spp_client_init_failure_releases_pending_open);
+    RUN_TEST(test_spp_close_without_open_releases_matching_pending_handle);
+    RUN_TEST(test_spp_cancel_before_pending_close_allows_later_retry);
 
     return UNITY_END();
 }
