@@ -221,6 +221,10 @@ struct InverterData {
   uint32_t DeviceType{0};
   uint32_t DeviceClass{0};
   std::string InverterTimestamp;
+  // Newest entry of the user event log (set by the BT task, published from the snapshot)
+  uint16_t LastEventCode{0};
+  std::string LastEventStr{"None"};
+  bool FaultActive{false};
 
   // Bitmask tracking which data categories were actually read this cycle.
   // Prevents publishing zero-initialized values that were never received.
@@ -741,6 +745,61 @@ inline std::string lookup_status_code(uint32_t code) {
     if (STATUS_CODES[i].code == code) return std::string(STATUS_CODES[i].message);
   }
   return "Code " + std::to_string(code);
+}
+
+// ---------------------------------------------------------------------------
+//  User event log record (ArchiveEventData 0x70100200), layout as in SBFspot
+// ---------------------------------------------------------------------------
+#pragma pack(push, 1)
+struct SmaEventData {
+  int32_t  date_time;
+  uint16_t entry_id;
+  uint16_t susy_id;
+  uint32_t ser_no;
+  uint16_t event_code;
+  uint16_t event_flags;
+  uint32_t group;
+  uint32_t ulong1;
+  uint32_t tag;
+  uint32_t counter;
+  char     args[16];
+};
+#pragma pack(pop)
+static_assert(sizeof(SmaEventData) == 48, "SmaEventData must match the 48-byte wire record");
+
+struct EventCodeEntry {
+  uint16_t code;
+  const char *description;
+};
+
+static const EventCodeEntry EVENT_CODE_TABLE[] = {
+    {0, "No Event"},
+    {8, "Waiting for grid voltage / Grid failure"},
+    {33, "Unstable operation (DC side)"},
+    {35, "Insulation resistance (Riso)"},
+    {38, "Overcurrent"},
+    {39, "Waiting for DC start conditions"},
+    {10010, "Restart diagnosis system"},
+    {10104, "Parameter 'Set user password' set successfully"},
+    {10105, "Setting parameter 'Set user password' failed"},
+    {10108, "Time adjusted / old time"},
+    {10109, "Time adjusted / new time"},
+};
+static const size_t EVENT_CODE_TABLE_SIZE = sizeof(EVENT_CODE_TABLE) / sizeof(EVENT_CODE_TABLE[0]);
+
+// Event flags: bits 14-15 = category (0 info, 1 warning, 2 error), bits 0-2 = type (0 = incoming)
+inline uint8_t event_category(uint16_t flags) { return (flags >> 14) & 3; }
+inline uint8_t event_type(uint16_t flags) { return flags & 7; }
+inline bool event_is_active_fault(uint16_t flags) {
+  return event_category(flags) == 2 && event_type(flags) == 0;
+}
+
+inline std::string lookup_event_code(uint16_t code, uint8_t category = 0) {
+  for (size_t i = 0; i < EVENT_CODE_TABLE_SIZE; i++) {
+    if (EVENT_CODE_TABLE[i].code == code) return std::string(EVENT_CODE_TABLE[i].description);
+  }
+  const char *cat_str = (category == 2) ? "Error" : (category == 1) ? "Warning" : "Info";
+  return std::string(cat_str) + " " + std::to_string(code);
 }
 
 // Query type tables — which data types to query in each cycle
