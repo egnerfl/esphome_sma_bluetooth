@@ -571,6 +571,10 @@ E_RC SmaInverterDevice::get_inverter_data(SmaBluetoothHub *hub, getInverterDataT
       command = 0x52000200; first = 0x00237700; last = 0x002377FF; break;
     case MeteringGridMsTotW:
       command = 0x51000200; first = 0x00463600; last = 0x004637FF; break;
+    case SpotRiso:  // IsolationFltA (0x254E) + IsolationLeakRis (0x254F)
+      command = 0x51000200; first = 0x00254E00; last = 0x00254FFF; break;
+    case GridStandard:
+      command = 0x51000200; first = 0x00671E00; last = 0x00671EFF; break;
     default:
       return E_BADARG;
   }
@@ -814,6 +818,17 @@ E_RC SmaInverterDevice::get_inverter_data_cfl(SmaBluetoothHub *hub, uint32_t com
             inv_data_.MeteringGridMsTotWOut = value32_; break;
           case MeteringGridMsTotWIn_LRI:
             inv_data_.MeteringGridMsTotWIn = value32_; break;
+          case IsolationFltA: {  // residual current, mA; 0 is a real reading, so check NaN on the raw value
+            int32_t raw = (int32_t) get_u32(recptr + 16);
+            if (!is_NaN(raw) && !is_NaN((uint32_t) raw) && raw >= 0) disp_data_.ResidualCurrent = (float) raw;
+            break;
+          }
+          case IsolationLeakRis:  // insulation resistance, Ohm
+            if (value32_ > 0) disp_data_.Riso = (float) value32_ / 1000.0f;
+            break;
+          case GridGuardCntry:
+            inv_data_.GridStandard = get_attribute(recptr, recordsize) & 0x00FFFFFF;
+            break;
           default:
             break;
         }
@@ -1092,6 +1107,7 @@ bool SmaInverterDevice::publish_sensors() {
     for (auto &phase : phases_) publish_sensor(phase.active_power, 0.0f);
     for (auto &pv : pvs_) publish_sensor(pv.active_power, 0.0f);
     publish_sensor(total_ac_power_, 0.0f);
+    publish_sensor(efficiency_sensor_, 0.0f);
     return false;
   }
   bool sensors_created = !prefix.empty() && !auto_sensors_created_;
@@ -1178,6 +1194,7 @@ void SmaInverterDevice::publish_sample_(const InverterData &inv_data_, const Dis
                  lookup_status_code(inv_data_.DeviceClass));
   publish_sensor(inverter_time_sensor_, inv_data_.InverterTimestamp);
   publish_sensor(last_event_sensor_, inv_data_.LastEventStr);
+  if (inv_data_.GridStandard > 0) publish_sensor(grid_standard_sensor_, lookup_status_code(inv_data_.GridStandard));
   publish_sensor(mac_address_sensor_, mac_string_);
 #endif
 #ifdef USE_BINARY_SENSOR
@@ -1189,6 +1206,15 @@ void SmaInverterDevice::publish_sample_(const InverterData &inv_data_, const Dis
   publish_sensor(inverter_fault_sensor_, inv_data_.FaultActive);
 #endif
   publish_sensor(last_event_code_sensor_, (float) inv_data_.LastEventCode);
+
+  {
+    float pac = (float) inv_data_.TotalPac;
+    if (pac == 0.0f) pac = (float) (inv_data_.Pac1 + inv_data_.Pac2 + inv_data_.Pac3);
+    float eta = conversion_efficiency(pac, (float) (inv_data_.Pdc1 + inv_data_.Pdc2));
+    if (eta >= 0.0f) publish_sensor(efficiency_sensor_, eta);
+  }
+  if (disp_data_.Riso > 0.0f) publish_sensor(insulation_resistance_sensor_, disp_data_.Riso);
+  if (disp_data_.ResidualCurrent >= 0.0f) publish_sensor(residual_current_sensor_, disp_data_.ResidualCurrent);
 }
 
 void SmaInverterDevice::publish_unavailable() {
