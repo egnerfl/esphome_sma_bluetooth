@@ -53,92 +53,9 @@ bool SmaInverterDevice::poll(SmaBluetoothHub *hub) {
   if (data_mutex_ == nullptr) return false;
   if (hub->should_stop()) return false;
   inv_data_.data_received = 0;
-  // Connect
-  if (!hub->spp_connect(bt_address_)) {
-    return false;
-  }
+  if (!connect_and_logon_(hub)) return false;
 
-  pkt_id_ = 1;
-
-  // Initialize SMA connection (retry once on failure — some inverters
-  // drop the BT connection during the init handshake intermittently)
-  E_RC rc = initialize_connection(hub);
-  if (rc != E_OK) {
-    ESP_LOGD(TAG, "[%s] init failed: %d, retrying...", mac_string_.c_str(), rc);
-    hub->spp_disconnect();
-    if (!hub->wait_or_stop(3000)) return false;
-    if (!hub->spp_connect(bt_address_)) return false;
-    pkt_id_ = 1;
-    rc = initialize_connection(hub);
-    if (rc != E_OK) {
-      ESP_LOGE(TAG, "[%s] init failed after retry: %d", mac_string_.c_str(), rc);
-      hub->spp_disconnect();
-      return false;
-    }
-  }
-
-  // Logon — try passwords
-  bool logged_on = false;
-  if (password_set_) {
-    // Use specific/cached password
-    rc = logon(hub, password_, USERGROUP);
-    if (rc == E_OK) {
-      logged_on = true;
-    } else if (configured_password_ || rc != E_INVPASSW) {
-      // Do not clear configured password on transient logon failure,
-      // and do not fall back to default passwords ("0000"/"1111") which locks out the inverter.
-      ESP_LOGW(TAG, "[%s] Configured password logon failed (rc=%d) - preserving password", mac_string_.c_str(), rc);
-      hub->spp_disconnect();
-      return false;
-    } else {
-      ESP_LOGW(TAG, "[%s] Cached password rejected, clearing cache", mac_string_.c_str());
-      password_set_ = false;
-      password_[0] = '\0';
-      // Reconnect needed after failed logon attempt
-      hub->spp_disconnect();
-      if (!hub->wait_or_stop(3000)) return false;
-      if (!hub->spp_connect(bt_address_)) return false;
-      pkt_id_ = 1;
-      rc = initialize_connection(hub);
-      if (rc != E_OK) {
-        hub->spp_disconnect();
-        return false;
-      }
-    }
-  }
-
-  if (!logged_on) {
-    // Try default passwords from hub config
-    for (const auto &pw : hub->get_passwords()) {
-      rc = logon(hub, pw.c_str(), USERGROUP);
-      if (rc == E_OK) {
-        set_working_password(pw);
-        logged_on = true;
-        break;
-      }
-      if (rc != E_INVPASSW) {
-        hub->spp_disconnect();
-        return false;
-      }
-      ESP_LOGD(TAG, "[%s] Password rejected, trying next...", mac_string_.c_str());
-      // Reconnect needed after failed logon
-      hub->spp_disconnect();
-      if (!hub->wait_or_stop(3000)) return false;
-      if (!hub->spp_connect(bt_address_)) return false;
-      pkt_id_ = 1;
-      rc = initialize_connection(hub);
-      if (rc != E_OK) {
-        hub->spp_disconnect();
-        return false;
-      }
-    }
-  }
-
-  if (!logged_on) {
-    ESP_LOGE(TAG, "[%s] All passwords failed", mac_string_.c_str());
-    hub->spp_disconnect();
-    return false;
-  }
+  E_RC rc = E_OK;
 
   // Query once-types (TypeLabel, SoftwareVersion)
   for (int i = 0; i < NUM_ONCE_TYPES; i++) {
@@ -226,6 +143,100 @@ bool SmaInverterDevice::poll(SmaBluetoothHub *hub) {
 
   // Signal main loop
   queue_sample_();
+  return true;
+}
+
+// ============================================================
+//  Session setup: SPP connect, init, logon
+// ============================================================
+
+bool SmaInverterDevice::connect_and_logon_(SmaBluetoothHub *hub) {
+  // Connect
+  if (!hub->spp_connect(bt_address_)) {
+    return false;
+  }
+
+  pkt_id_ = 1;
+
+  // Initialize SMA connection (retry once on failure — some inverters
+  // drop the BT connection during the init handshake intermittently)
+  E_RC rc = initialize_connection(hub);
+  if (rc != E_OK) {
+    ESP_LOGD(TAG, "[%s] init failed: %d, retrying...", mac_string_.c_str(), rc);
+    hub->spp_disconnect();
+    if (!hub->wait_or_stop(3000)) return false;
+    if (!hub->spp_connect(bt_address_)) return false;
+    pkt_id_ = 1;
+    rc = initialize_connection(hub);
+    if (rc != E_OK) {
+      ESP_LOGE(TAG, "[%s] init failed after retry: %d", mac_string_.c_str(), rc);
+      hub->spp_disconnect();
+      return false;
+    }
+  }
+
+  // Logon — try passwords
+  bool logged_on = false;
+  if (password_set_) {
+    // Use specific/cached password
+    rc = logon(hub, password_, USERGROUP);
+    if (rc == E_OK) {
+      logged_on = true;
+    } else if (configured_password_ || rc != E_INVPASSW) {
+      // Do not clear configured password on transient logon failure,
+      // and do not fall back to default passwords ("0000"/"1111") which locks out the inverter.
+      ESP_LOGW(TAG, "[%s] Configured password logon failed (rc=%d) - preserving password", mac_string_.c_str(), rc);
+      hub->spp_disconnect();
+      return false;
+    } else {
+      ESP_LOGW(TAG, "[%s] Cached password rejected, clearing cache", mac_string_.c_str());
+      password_set_ = false;
+      password_[0] = '\0';
+      // Reconnect needed after failed logon attempt
+      hub->spp_disconnect();
+      if (!hub->wait_or_stop(3000)) return false;
+      if (!hub->spp_connect(bt_address_)) return false;
+      pkt_id_ = 1;
+      rc = initialize_connection(hub);
+      if (rc != E_OK) {
+        hub->spp_disconnect();
+        return false;
+      }
+    }
+  }
+
+  if (!logged_on) {
+    // Try default passwords from hub config
+    for (const auto &pw : hub->get_passwords()) {
+      rc = logon(hub, pw.c_str(), USERGROUP);
+      if (rc == E_OK) {
+        set_working_password(pw);
+        logged_on = true;
+        break;
+      }
+      if (rc != E_INVPASSW) {
+        hub->spp_disconnect();
+        return false;
+      }
+      ESP_LOGD(TAG, "[%s] Password rejected, trying next...", mac_string_.c_str());
+      // Reconnect needed after failed logon
+      hub->spp_disconnect();
+      if (!hub->wait_or_stop(3000)) return false;
+      if (!hub->spp_connect(bt_address_)) return false;
+      pkt_id_ = 1;
+      rc = initialize_connection(hub);
+      if (rc != E_OK) {
+        hub->spp_disconnect();
+        return false;
+      }
+    }
+  }
+
+  if (!logged_on) {
+    ESP_LOGE(TAG, "[%s] All passwords failed", mac_string_.c_str());
+    hub->spp_disconnect();
+    return false;
+  }
   return true;
 }
 
@@ -1345,6 +1356,228 @@ void SmaInverterDevice::create_auto_sensors(const std::string &prefix) {
   ESP_LOGI(TAG, "Auto-sensors DONE for '%s'. App sensors=%d",
            prefix.c_str(), (int)App.get_sensors().size());
 }
+
+
+#ifdef USE_SMA_HISTORY_SERVER
+// ============================================================
+//  Archive export (history_server)
+// ============================================================
+
+bool SmaInverterDevice::open_export_session_(SmaBluetoothHub *hub, int sock) {
+  if (connect_and_logon_(hub)) return true;
+  char msg[96];
+  int len = snprintf(msg, sizeof(msg), "# [%s] connect/logon failed\r\n", mac_string_.c_str());
+  SmaBluetoothHub::send_all(sock, msg, len);
+  return false;
+}
+
+void SmaInverterDevice::close_export_session_(SmaBluetoothHub *hub) {
+  logoff(hub);
+  hub->spp_disconnect();
+}
+
+bool SmaInverterDevice::query_archive_(SmaBluetoothHub *hub, uint32_t command, time_t from, time_t to,
+                                       size_t record_size, const std::function<bool(const uint8_t *)> &on_record) {
+  // The first archive query after logon is sometimes answered with an error
+  // or not at all: retry it once.
+  for (int attempt = 0; attempt < 2; attempt++) {
+    if (hub->should_stop()) return false;
+    hub->bt_flush_rx();
+    do {
+      pkt_id_ = (pkt_id_ + 1) & 0x7FFF;
+      write_packet_header(pkt_buf_, 0x01, inv_data_.btAddress);
+      write_packet(pkt_buf_, 0x09, 0xE0, 0, inv_data_.SUSyID, inv_data_.Serial);
+      write_32(pkt_buf_, command);
+      write_32(pkt_buf_, (uint32_t) from);
+      write_32(pkt_buf_, (uint32_t) to);
+      write_packet_trailer(pkt_buf_);
+      write_packet_length(pkt_buf_);
+    } while (!is_crc_valid(pkt_buf_[pkt_buf_pos_ - 3], pkt_buf_[pkt_buf_pos_ - 2]));
+    hub->bt_send_packet(pkt_buf_, pkt_buf_pos_);
+
+    bool answered = false;
+    bool error_status = false;
+    uint16_t pkt_count = 0;
+    int stale = 0;
+    int packets = 0;
+    do {
+      if (++packets > 512) break;
+      E_RC rc = get_packet(hub, inv_data_.btAddress, 1);
+      if (rc != E_OK || pkt_buf_pos_ < 41 || !validate_checksum()) break;
+      // A late answer to an earlier request can arrive first: skip it
+      if ((get_u16(pkt_buf_ + 27) & 0x7FFF) != pkt_id_) {
+        if (++stale > 5) break;
+        pkt_count = 1;
+        continue;
+      }
+      answered = true;
+      if (get_u16(pkt_buf_ + 23) != 0) {
+        error_status = true;
+        break;
+      }
+      if (pkt_buf_pos_ <= 44) break;  // empty archive range
+      pkt_count = get_u16(pkt_buf_ + 25);
+      for (size_t x = 41; x + record_size <= (size_t) pkt_buf_pos_ - 3; x += record_size) {
+        if (!on_record(pkt_buf_ + x)) return false;
+      }
+    } while (pkt_count > 0);
+
+    if (answered && (!error_status || attempt == 1)) return true;
+    ESP_LOGD(TAG, "[%s] Archive query 0x%08X %s, retrying", mac_string_.c_str(), (unsigned) command,
+             answered ? "answered with an error" : "not answered");
+  }
+  return false;
+}
+
+// 5-minute archive (ArchiveDayData 0x70000200): one query per day.
+bool SmaInverterDevice::stream_spot_history(SmaBluetoothHub *hub, int sock, time_t from, time_t to) {
+  ESP_LOGI(TAG, "[%s] Exporting 5-minute archive %ld..%ld", mac_string_.c_str(), (long) from, (long) to);
+  if (!open_export_session_(hub, sock)) return true;  // reported as a # line, try the next inverter
+
+  uint64_t prev_wh = 0;
+  time_t prev_time = 0;
+  uint32_t rows = 0;
+  bool client_ok = true;
+  auto on_record = [&](const uint8_t *p) {
+    ArchiveRecord rec;
+    if (!parse_archive_record(p, rec)) return true;
+    if (rec.time <= prev_time) return true;  // day windows overlap by 10 min
+    float power_w = archive_average_power_w(prev_wh, prev_time, rec.wh, rec.time);
+    prev_wh = rec.wh;
+    prev_time = rec.time;
+
+    struct tm r_tm;
+    localtime_r(&rec.time, &r_tm);
+    char time_str[24];
+    strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", &r_tm);
+    char line[128];
+    int len = snprintf(line, sizeof(line), "%ld,%s,%s,%.3f,%.0f\r\n", (long) rec.time, time_str,
+                       mac_string_.c_str(), (double) rec.wh / 1000.0, power_w);
+    client_ok = SmaBluetoothHub::send_all(sock, line, len);
+    rows++;
+    return client_ok;
+  };
+
+  for (time_t day = from; day <= to && client_ok; day += 86400) {
+    // Window starts 10 min early so the first record of the day gets a power value
+    query_archive_(hub, 0x70000200, day - 600, day + 86100, ARCHIVE_RECORD_SIZE, on_record);
+    if (!hub->wait_or_stop(hub->query_delay_ms())) break;
+  }
+
+  close_export_session_(hub);
+  ESP_LOGI(TAG, "[%s] 5-minute export: %u rows%s", mac_string_.c_str(), (unsigned) rows,
+           client_ok ? "" : " (client closed the connection)");
+  return client_ok;
+}
+
+// Daily lifetime totals (ArchiveMonthData 0x70200200): one query per month.
+bool SmaInverterDevice::stream_daily_history(SmaBluetoothHub *hub, int sock, int start_year, int end_year) {
+  ESP_LOGI(TAG, "[%s] Exporting daily totals %d..%d", mac_string_.c_str(), start_year, end_year);
+  if (!open_export_session_(hub, sock)) return true;  // reported as a # line, try the next inverter
+
+  time_t now = time(nullptr);
+  struct tm tm_now {};
+  localtime_r(&now, &tm_now);
+
+  uint64_t prev_wh = 0;
+  long prev_day = -1;
+  uint32_t rows = 0;
+  bool client_ok = true;
+
+  for (int y = start_year; y <= end_year && client_ok; y++) {
+    int last_month = (y == tm_now.tm_year + 1900) ? tm_now.tm_mon : 11;
+    for (int m = 0; m <= last_month && client_ok; m++) {
+      struct tm start_tm {};
+      start_tm.tm_year = y - 1900;
+      start_tm.tm_mon = m;
+      start_tm.tm_mday = 1;
+      start_tm.tm_hour = 12;
+      start_tm.tm_isdst = -1;
+      time_t month_start = mktime(&start_tm);
+
+      // The query window overlaps the neighbouring months; keep only this
+      // month's records, once per calendar day.
+      auto on_record = [&](const uint8_t *p) {
+        ArchiveRecord rec;
+        if (!parse_archive_record(p, rec)) return true;
+        struct tm r_tm;
+        localtime_r(&rec.time, &r_tm);
+        if (r_tm.tm_mon != m || r_tm.tm_year + 1900 != y) return true;
+        long day = (long) (rec.time / 86400);
+        if (day <= prev_day) return true;
+        prev_day = day;
+
+        double day_kwh = (prev_wh > 0 && rec.wh >= prev_wh) ? (double) (rec.wh - prev_wh) / 1000.0 : 0.0;
+        prev_wh = rec.wh;
+
+        char date_str[16];
+        strftime(date_str, sizeof(date_str), "%Y-%m-%d", &r_tm);
+        char line[128];
+        int len = snprintf(line, sizeof(line), "%ld,%s,%s,%.3f,%.3f\r\n", (long) rec.time, date_str,
+                           mac_string_.c_str(), (double) rec.wh / 1000.0, day_kwh);
+        client_ok = SmaBluetoothHub::send_all(sock, line, len);
+        rows++;
+        return client_ok;
+      };
+
+      query_archive_(hub, 0x70200200, month_start - 2 * 86400, month_start + 33 * 86400, ARCHIVE_RECORD_SIZE,
+                     on_record);
+      if (!hub->wait_or_stop(hub->query_delay_ms())) break;
+    }
+    if (hub->should_stop()) break;
+  }
+
+  close_export_session_(hub);
+  ESP_LOGI(TAG, "[%s] Daily export: %u rows%s", mac_string_.c_str(), (unsigned) rows,
+           client_ok ? "" : " (client closed the connection)");
+  return client_ok;
+}
+
+// User event log (ArchiveEventData 0x70100200): 30-day chunks keep each
+// answer to a few packets.
+bool SmaInverterDevice::stream_event_log(SmaBluetoothHub *hub, int sock, time_t from, time_t to) {
+  ESP_LOGI(TAG, "[%s] Exporting event log %ld..%ld", mac_string_.c_str(), (long) from, (long) to);
+  if (!open_export_session_(hub, sock)) return true;  // reported as a # line, try the next inverter
+
+  uint32_t rows = 0;
+  bool client_ok = true;
+  auto on_record = [&](const uint8_t *p) {
+    SmaEventData ev;
+    memcpy(&ev, p, sizeof(ev));
+    if (ev.date_time == 0) return true;
+
+    time_t ev_time = (time_t) ev.date_time;
+    struct tm e_tm;
+    localtime_r(&ev_time, &e_tm);
+    char time_str[24];
+    strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", &e_tm);
+    uint8_t category = event_category(ev.event_flags);
+    std::string desc = lookup_event_code(ev.event_code, category);
+
+    char line[256];
+    int len = snprintf(line, sizeof(line), "%ld,%s,%s,%u,%u,0x%04X,%u,%u,%lu,%lu,\"%s\"\r\n", (long) ev_time,
+                       time_str, mac_string_.c_str(), (unsigned) ev.entry_id, (unsigned) ev.event_code,
+                       (unsigned) ev.event_flags, (unsigned) category, (unsigned) event_type(ev.event_flags),
+                       (unsigned long) ev.group, (unsigned long) ev.tag, desc.c_str());
+    if (len >= (int) sizeof(line)) len = sizeof(line) - 1;
+    client_ok = SmaBluetoothHub::send_all(sock, line, len);
+    rows++;
+    return client_ok;
+  };
+
+  const time_t chunk = (time_t) 30 * 86400;
+  for (time_t cur = from; cur <= to && client_ok; cur += chunk) {
+    time_t chunk_end = std::min(cur + chunk - 1, to);
+    query_archive_(hub, 0x70100200, cur, chunk_end, sizeof(SmaEventData), on_record);
+    if (!hub->wait_or_stop(hub->query_delay_ms())) break;
+  }
+
+  close_export_session_(hub);
+  ESP_LOGI(TAG, "[%s] Event export: %u rows%s", mac_string_.c_str(), (unsigned) rows,
+           client_ok ? "" : " (client closed the connection)");
+  return client_ok;
+}
+#endif  // USE_SMA_HISTORY_SERVER
 
 }  // namespace sma_bluetooth
 }  // namespace esphome

@@ -54,6 +54,12 @@ class CodegenTests(unittest.TestCase):
                 self.assertNotIn("SMA_DC_IDX_SIGNAL_STRENGTH", defines)
                 if fixture == "manual.yaml":
                     self.assertNotIn("add_inverter_config", main)
+                    self.assertIn("#define USE_SMA_HISTORY_SERVER\n", defines)
+                    self.assertIn("sma_hub->set_history_port(8234);", main)
+                else:
+                    # The archive export is opt-in: no define, no server task
+                    self.assertNotIn("USE_SMA_HISTORY_SERVER", defines)
+                    self.assertNotIn("set_history_port", main)
 
     def test_child_relation_is_preserved(self):
         defines, main = self.generate("subdevices.yaml", child=True)

@@ -21,6 +21,10 @@
 #include <vector>
 #include <atomic>
 
+#ifdef USE_SMA_HISTORY_SERVER
+#include <lwip/sockets.h>
+#endif
+
 namespace esphome {
 namespace sma_bluetooth {
 
@@ -96,6 +100,13 @@ class SmaBluetoothHub : public Component {
   const std::vector<std::string> &get_passwords() const { return passwords_; }
   uint32_t query_delay_ms() const { return query_delay_ms_; }
 
+#ifdef USE_SMA_HISTORY_SERVER
+  // Opt-in archive export over HTTP (history_server:)
+  void set_history_port(uint16_t port) { history_port_ = port; }
+  // send() until everything is written; false once the client is gone
+  static bool send_all(int sock, const char *data, size_t len);
+#endif
+
  protected:
   // Static callbacks (BT stack context)
   static void spp_callback(esp_spp_cb_event_t event, esp_spp_cb_param_t *param);
@@ -119,6 +130,23 @@ class SmaBluetoothHub : public Component {
 
   // Night mode
   bool is_nighttime() const;
+
+  // Idle wait of the BT task loop: like wait_or_stop(), but returns early
+  // when an archive export request is waiting.
+  bool idle_wait_(uint32_t delay_ms) const;
+  bool history_pending_() const;
+
+#ifdef USE_SMA_HISTORY_SERVER
+  static void history_server_task_(void *param);
+  void serve_history_client_(int sock);
+  void run_history_request_();  // BT task
+
+  uint16_t history_port_{8234};
+  HistoryRequest history_req_{};          // written by the server task before history_sock_
+  std::atomic<int> history_sock_{-1};     // >= 0: request waiting for the BT task
+  SemaphoreHandle_t history_done_sem_{nullptr};
+  TaskHandle_t history_task_handle_{nullptr};
+#endif
 
   // Pre-create devices/sensors during setup (before API connects)
   void pre_create_devices_();

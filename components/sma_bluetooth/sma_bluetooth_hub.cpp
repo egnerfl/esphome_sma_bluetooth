@@ -66,6 +66,15 @@ void SmaBluetoothHub::setup() {
     return;
   }
   ESP_LOGI(TAG, "BT task launched");
+
+#ifdef USE_SMA_HISTORY_SERVER
+  history_done_sem_ = xSemaphoreCreateBinary();
+  if (history_done_sem_ == nullptr ||
+      xTaskCreatePinnedToCore(history_server_task_, "sma_history", 4096, this, 1, &history_task_handle_,
+                              tskNO_AFFINITY) != pdPASS) {
+    ESP_LOGE(TAG, "Could not start the archive export server");
+  }
+#endif
 }
 
 void SmaBluetoothHub::loop() {
@@ -130,6 +139,9 @@ void SmaBluetoothHub::dump_config() {
   ESP_LOGCONFIG(TAG, "  Default passwords: %d configured", (int)passwords_.size());
   ESP_LOGCONFIG(TAG, "  Inverter configs: %d", (int)inverter_configs_.size());
   ESP_LOGCONFIG(TAG, "  Registered devices: %d", (int)get_devices_().size());
+#ifdef USE_SMA_HISTORY_SERVER
+  ESP_LOGCONFIG(TAG, "  Archive export: http://<device>:%u/history", history_port_);
+#endif
   ESP_LOGCONFIG(TAG, "  Free heap: %u bytes", esp_get_free_heap_size());
 }
 
@@ -399,6 +411,25 @@ void SmaBluetoothHub::bt_flush_rx() {
 // ============================================================
 //  SPP connection management
 // ============================================================
+
+bool SmaBluetoothHub::history_pending_() const {
+#ifdef USE_SMA_HISTORY_SERVER
+  return history_sock_.load() >= 0;
+#else
+  return false;
+#endif
+}
+
+bool SmaBluetoothHub::idle_wait_(uint32_t delay_ms) const {
+  const TickType_t start = xTaskGetTickCount();
+  const TickType_t duration = pdMS_TO_TICKS(delay_ms);
+  while (!should_stop() && !history_pending_()) {
+    TickType_t elapsed = xTaskGetTickCount() - start;
+    if (elapsed >= duration) return true;
+    vTaskDelay(std::min(duration - elapsed, std::max<TickType_t>(1, pdMS_TO_TICKS(100))));
+  }
+  return !should_stop();
+}
 
 bool SmaBluetoothHub::wait_or_stop(uint32_t delay_ms) const {
   const TickType_t start = xTaskGetTickCount();
@@ -705,6 +736,14 @@ void SmaBluetoothHub::bt_task_loop() {
   bool nvs_passwords_saved = false;
 
   while (!stop_task_) {
+#ifdef USE_SMA_HISTORY_SERVER
+    // On-demand archive export (requests are refused while paused)
+    if (history_pending_()) {
+      run_history_request_();
+      continue;
+    }
+#endif
+
     // External pause gate (see set_paused())
     if (paused_) {
       vTaskDelay(pdMS_TO_TICKS(100));
@@ -714,7 +753,7 @@ void SmaBluetoothHub::bt_task_loop() {
     // Night mode check
     if (is_nighttime()) {
       ESP_LOGD(TTAG, "Night mode, sleeping 60 s");
-      wait_or_stop(60 * 1000);
+      idle_wait_(60 * 1000);
       continue;
     }
 
@@ -732,14 +771,14 @@ void SmaBluetoothHub::bt_task_loop() {
     auto devices = get_devices_();
     if (devices.empty()) {
       ESP_LOGD(TTAG, "No devices registered, waiting 30s...");
-      wait_or_stop(30000);
+      idle_wait_(30000);
       continue;
     }
 
     // Poll each device sequentially
     bool any_polled = false;
     for (auto *device : devices) {
-      if (stop_task_ || paused_) break;
+      if (stop_task_ || paused_ || history_pending_()) break;
 
       // Check if it's time to poll this device
       uint32_t now_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
@@ -805,7 +844,7 @@ void SmaBluetoothHub::bt_task_loop() {
 
     if (!any_polled) {
       // All devices recently polled; sleep until next one is due
-      wait_or_stop(5000);
+      idle_wait_(5000);
     }
   }
 
@@ -1008,6 +1047,188 @@ void SmaBluetoothHub::pre_create_devices_() {
              prefix.c_str(), cfg->mac_string.c_str());
   }
 }
+
+
+#ifdef USE_SMA_HISTORY_SERVER
+// ============================================================
+//  Archive export over HTTP (history_server)
+// ============================================================
+//
+// A small socket server on its own task. It parses the request, sends the
+// HTTP + CSV header and hands the request to the BT task, which pauses
+// polling, streams the rows straight to the socket and then resumes. Only one
+// request is served at a time.
+
+static const char *const HISTORY_USAGE =
+    "SMA Bluetooth archive export\r\n"
+    "\r\n"
+    "GET /history?days=N|all[&mac=AA:BB:CC:DD:EE:FF]     5-minute data, N = 1..180 (all = 120)\r\n"
+    "GET /history?from=EPOCH[&to=EPOCH][&mac=...]         5-minute data for a window\r\n"
+    "GET /history?type=daily[&years=N|all][&mac=...]      daily lifetime totals (default: 4 years)\r\n"
+    "GET /history?type=daily&start_year=YYYY[&mac=...]\r\n"
+    "GET /history?type=events[&from=EPOCH][&to=EPOCH][&mac=...]  user event log (default: 400 days)\r\n"
+    "\r\n"
+    "from/to are epoch seconds in the inverter's clock. Lines starting with # are status comments.\r\n";
+
+bool SmaBluetoothHub::send_all(int sock, const char *data, size_t len) {
+  while (len > 0) {
+    int n = send(sock, data, len, 0);
+    if (n <= 0) return false;
+    data += n;
+    len -= (size_t) n;
+  }
+  return true;
+}
+
+static void send_text_response(int sock, const char *status, const char *body) {
+  char hdr[160];
+  int len = snprintf(hdr, sizeof(hdr),
+                     "HTTP/1.1 %s\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n", status);
+  SmaBluetoothHub::send_all(sock, hdr, len);
+  SmaBluetoothHub::send_all(sock, body, strlen(body));
+}
+
+void SmaBluetoothHub::history_server_task_(void *param) {
+  auto *hub = static_cast<SmaBluetoothHub *>(param);
+  int server_sock = -1;
+  while (!hub->stop_task_) {
+    server_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+    if (server_sock >= 0) {
+      int opt = 1;
+      setsockopt(server_sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+      struct sockaddr_in addr {};
+      addr.sin_family = AF_INET;
+      addr.sin_addr.s_addr = htonl(INADDR_ANY);
+      addr.sin_port = htons(hub->history_port_);
+      if (bind(server_sock, (struct sockaddr *) &addr, sizeof(addr)) == 0 && listen(server_sock, 2) == 0) break;
+      close(server_sock);
+      server_sock = -1;
+    }
+    ESP_LOGW(TAG, "Archive export: cannot listen on port %u, retrying", hub->history_port_);
+    vTaskDelay(pdMS_TO_TICKS(5000));
+  }
+  if (server_sock >= 0) ESP_LOGI(TAG, "Archive export listening on port %u", hub->history_port_);
+
+  while (!hub->stop_task_ && server_sock >= 0) {
+    int client = accept(server_sock, nullptr, nullptr);
+    if (client < 0) {
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
+    hub->serve_history_client_(client);
+  }
+  if (server_sock >= 0) close(server_sock);
+  hub->history_task_handle_ = nullptr;
+  vTaskDelete(nullptr);
+}
+
+void SmaBluetoothHub::serve_history_client_(int sock) {
+  struct timeval tv {};
+  tv.tv_sec = 15;
+  setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+  // Only the request line matters; read up to the end of the headers
+  char buf[512];
+  size_t total = 0;
+  while (total < sizeof(buf) - 1) {
+    int n = recv(sock, buf + total, sizeof(buf) - 1 - total, 0);
+    if (n <= 0) break;
+    total += (size_t) n;
+    buf[total] = '\0';
+    if (strstr(buf, "\r\n\r\n") != nullptr) break;
+  }
+  buf[total] = '\0';
+
+  if (total > 0) {
+    time_t now = time(nullptr);
+    struct tm tm_now {};
+    localtime_r(&now, &tm_now);
+    HistoryRequest req;
+
+    if (!parse_history_request(buf, now, tm_now.tm_year + 1900, req)) {
+      bool root = strncmp(buf, "GET / ", 6) == 0;
+      send_text_response(sock, root ? "200 OK" : "404 Not Found", HISTORY_USAGE);
+    } else if (now < MIN_VALID_TIME) {
+      send_text_response(sock, "503 Service Unavailable", "ESP clock not synchronized yet\r\n");
+    } else if (should_stop()) {
+      send_text_response(sock, "503 Service Unavailable", "Polling is paused, try again later\r\n");
+    } else {
+      const char *filename = "sma_history_spot.csv";
+      const char *columns = "timestamp,datetime,inverter_mac,total_kwh,power_w";
+      if (req.kind == HistoryKind::DAILY_TOTALS) {
+        filename = "sma_history_daily.csv";
+        columns = "timestamp,date,inverter_mac,total_kwh,day_kwh";
+      } else if (req.kind == HistoryKind::EVENTS) {
+        filename = "sma_events.csv";
+        columns = "timestamp,datetime,inverter_mac,entry_id,event_code,flags,category,type,group,tag,description";
+      }
+      char hdr[384];
+      int len = snprintf(hdr, sizeof(hdr),
+                         "HTTP/1.1 200 OK\r\nContent-Type: text/csv; charset=utf-8\r\n"
+                         "Content-Disposition: attachment; filename=\"%s\"\r\nConnection: close\r\n\r\n%s\r\n",
+                         filename, columns);
+      if (send_all(sock, hdr, len)) {
+        history_req_ = req;
+        xSemaphoreTake(history_done_sem_, 0);
+        history_sock_.store(sock);
+        // The BT task streams the rows; wait until it is done with the socket
+        while (xSemaphoreTake(history_done_sem_, pdMS_TO_TICKS(1000)) != pdTRUE) {
+          if (stop_task_) return;  // shutting down: the BT task may still hold the socket
+        }
+      }
+    }
+  }
+
+  // Send FIN, drain unread bytes so close() doesn't reset the connection
+  shutdown(sock, SHUT_WR);
+  char drain[64];
+  while (recv(sock, drain, sizeof(drain), MSG_DONTWAIT) > 0) {
+  }
+  close(sock);
+}
+
+void SmaBluetoothHub::run_history_request_() {
+  const int sock = history_sock_.load();
+  const HistoryRequest req = history_req_;
+  ESP_LOGI(TAG, "Archive export started (type %u)", (unsigned) req.kind);
+
+  size_t matched = 0;
+  for (auto *device : get_devices_()) {
+    if (should_stop()) break;
+    if (req.mac[0] != '\0' && !same_mac_(req.mac, device->mac_string())) continue;
+    if (matched++ > 0 && !wait_or_stop(inter_inverter_delay_ms_)) break;
+
+    bool client_ok = true;
+    switch (req.kind) {
+      case HistoryKind::SPOT_5MIN:
+        client_ok = device->stream_spot_history(this, sock, req.from, req.to);
+        break;
+      case HistoryKind::DAILY_TOTALS:
+        client_ok = device->stream_daily_history(this, sock, req.start_year, req.end_year);
+        break;
+      case HistoryKind::EVENTS:
+        client_ok = device->stream_event_log(this, sock, req.from, req.to);
+        break;
+      default:
+        break;
+    }
+    if (!client_ok) break;  // client closed the connection
+  }
+
+  if (matched == 0) {
+    static const char MSG[] = "# no matching inverter\r\n";
+    send_all(sock, MSG, sizeof(MSG) - 1);
+  } else if (should_stop()) {
+    static const char MSG[] = "# aborted: polling paused or shutting down\r\n";
+    send_all(sock, MSG, sizeof(MSG) - 1);
+  }
+
+  history_sock_.store(-1);
+  xSemaphoreGive(history_done_sem_);
+  ESP_LOGI(TAG, "Archive export finished");
+}
+#endif  // USE_SMA_HISTORY_SERVER
 
 }  // namespace sma_bluetooth
 }  // namespace esphome

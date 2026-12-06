@@ -16,6 +16,7 @@
 #include "esphome/core/device.h"
 #endif
 
+#include <functional>
 #include <string>
 #include <atomic>
 #include "freertos/FreeRTOS.h"
@@ -109,6 +110,15 @@ class SmaInverterDevice {
   // Called by hub's BT task — full poll cycle
   bool poll(SmaBluetoothHub *hub);
 
+#ifdef USE_SMA_HISTORY_SERVER
+  // Archive export (history_server). Called by the hub's BT task; each opens
+  // its own session, writes CSV rows to the client socket and disconnects.
+  // Returns false only when the client has closed the connection.
+  bool stream_spot_history(SmaBluetoothHub *hub, int sock, time_t from, time_t to);
+  bool stream_daily_history(SmaBluetoothHub *hub, int sock, int start_year, int end_year);
+  bool stream_event_log(SmaBluetoothHub *hub, int sock, time_t from, time_t to);
+#endif
+
   // Called from main loop to publish cached data to ESPHome sensors
   // Returns true if new auto-sensors were just created (caller should reboot)
   bool publish_sensors();
@@ -195,6 +205,20 @@ class SmaInverterDevice {
   bool get_bt_signal_strength(SmaBluetoothHub *hub);
   bool sync_inverter_time(SmaBluetoothHub *hub);
   bool query_latest_events(SmaBluetoothHub *hub);
+
+  // SPP connect + init + logon with the password handling of poll().
+  // On failure the connection is already closed.
+  bool connect_and_logon_(SmaBluetoothHub *hub);
+
+#ifdef USE_SMA_HISTORY_SERVER
+  // Sends one archive request and calls on_record for every record of
+  // record_size bytes in the answer. on_record returns false to abort
+  // (client gone). Returns false if the inverter never answered or on abort.
+  bool query_archive_(SmaBluetoothHub *hub, uint32_t command, time_t from, time_t to, size_t record_size,
+                      const std::function<bool(const uint8_t *)> &on_record);
+  bool open_export_session_(SmaBluetoothHub *hub, int sock);
+  void close_export_session_(SmaBluetoothHub *hub);
+#endif
 
   // Packet building helpers
   void write_packet_header(uint8_t *buf, uint16_t control, const uint8_t *dest);
