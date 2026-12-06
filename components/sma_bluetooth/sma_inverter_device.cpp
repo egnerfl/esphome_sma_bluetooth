@@ -182,6 +182,31 @@ bool SmaInverterDevice::poll(SmaBluetoothHub *hub) {
     }
   }
 
+  // Set the inverter clock once per day (only once SNTP time is valid)
+  time_t now = time(nullptr);
+  if (now > MIN_VALID_TIME) {
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    uint8_t today = tm_now.tm_mday;
+    if (today != last_time_sync_day_) {
+      if (sync_inverter_time(hub)) last_time_sync_day_ = today;
+      if (!hub->wait_or_stop(hub->query_delay_ms())) {
+        hub->spp_disconnect();
+        return false;
+      }
+    }
+  }
+
+  // Newest event-log entry: every 4th cycle, or every cycle while a fault is active
+  if (++event_query_counter_ >= 4 || inv_data_.FaultActive) {
+    event_query_counter_ = 0;
+    query_latest_events(hub);
+    if (!hub->wait_or_stop(hub->query_delay_ms())) {
+      hub->spp_disconnect();
+      return false;
+    }
+  }
+
   // Compute derived values
   handle_missing_values();
 
@@ -339,6 +364,162 @@ E_RC SmaInverterDevice::logon(SmaBluetoothHub *hub, const char *password, uint8_
 }
 
 // ============================================================
+//  SMA protocol: inverter clock (read, and set when it drifted)
+// ============================================================
+
+bool SmaInverterDevice::sync_inverter_time(SmaBluetoothHub *hub) {
+  time_t hosttime = time(nullptr);
+  if (hosttime < MIN_VALID_TIME) return false;
+
+  do {
+    pkt_id_ = (pkt_id_ + 1) & 0x7FFF;
+    write_packet_header(pkt_buf_, 0x01, FFS_6);
+    write_packet(pkt_buf_, 0x10, 0xA0, 0, 0xFFFF, 0xFFFFFFFF);
+    write_32(pkt_buf_, 0xF000020A);
+    write_32(pkt_buf_, 0x00236D00);
+    write_32(pkt_buf_, 0x00236D00);
+    write_32(pkt_buf_, 0x00236D00);
+    write_32(pkt_buf_, 0);
+    write_32(pkt_buf_, 0);
+    write_32(pkt_buf_, 0);
+    write_32(pkt_buf_, 0);
+    write_32(pkt_buf_, 1);
+    write_32(pkt_buf_, 1);
+    write_packet_trailer(pkt_buf_);
+    write_packet_length(pkt_buf_);
+  } while (!is_crc_valid(pkt_buf_[pkt_buf_pos_ - 3], pkt_buf_[pkt_buf_pos_ - 2]));
+
+  hub->bt_send_packet(pkt_buf_, pkt_buf_pos_);
+
+  E_RC rc = get_packet(hub, inv_data_.btAddress, 1);
+  if (rc != E_OK || pkt_buf_pos_ < 68 || !validate_checksum()) {
+    ESP_LOGD(TAG, "[%s] Time query failed: rc=%d", mac_string_.c_str(), rc);
+    return false;
+  }
+
+  time_t inv_time = (time_t) get_u32(pkt_buf_ + 45);
+  uint32_t tz = get_u32(pkt_buf_ + 57) & 0xFFFFFFFE;
+  uint32_t dst = get_u32(pkt_buf_ + 57) & 0x00000001;
+  uint32_t timeset_count = get_u32(pkt_buf_ + 61);
+
+  time_t diff = inv_time - hosttime;
+  ESP_LOGD(TAG, "[%s] Inverter time: %ld, host: %ld (diff: %ld s, tz=%d, dst=%u)", mac_string_.c_str(),
+           (long) inv_time, (long) hosttime, (long) diff, (int) (int32_t) tz, (unsigned) dst);
+
+  // An inverter whose RTC lost power reports 0x88888888 (SMA NaN) as time zone; writing that
+  // back makes it ignore the whole set-time request, so fall back to the ESP's local offset.
+  int32_t tz_s = (int32_t) tz;
+  if (tz == 0x88888888 || tz_s < -12 * 3600 || tz_s > 14 * 3600) {
+    struct tm tm_utc, tm_loc;
+    gmtime_r(&hosttime, &tm_utc);
+    localtime_r(&hosttime, &tm_loc);
+    tm_utc.tm_isdst = tm_loc.tm_isdst;
+    time_t offset = mktime(&tm_loc) - mktime(&tm_utc);
+    // standard-time offset with dst=0, which is what working units of the same series report
+    tz = (uint32_t) (int32_t) (offset - (tm_loc.tm_isdst > 0 ? 3600 : 0)) & 0xFFFFFFFE;
+    dst = 0;
+    ESP_LOGW(TAG, "[%s] Inverter time zone invalid, using tz=%d dst=%u", mac_string_.c_str(),
+             (int) (int32_t) tz, (unsigned) dst);
+  }
+
+  // A difference of more than a year is normally a bad read and is skipped, unless the inverter
+  // clock was obviously reset (before 2020): then it is always wrong and must be corrected.
+  bool rtc_reset = inv_time < 1577836800;  // 2020-01-01
+  time_t abs_diff = diff < 0 ? -diff : diff;
+  if (abs_diff > 60 && (abs_diff < 86400 * 365 || rtc_reset)) {
+    ESP_LOGI(TAG, "[%s] Setting inverter clock (off by %ld s)", mac_string_.c_str(), (long) diff);
+    do {
+      pkt_id_ = (pkt_id_ + 1) & 0x7FFF;
+      write_packet_header(pkt_buf_, 0x01, FFS_6);
+      write_packet(pkt_buf_, 0x10, 0xA0, 0, 0xFFFF, 0xFFFFFFFF);
+      write_32(pkt_buf_, 0xF000020A);
+      write_32(pkt_buf_, 0x00236D00);
+      write_32(pkt_buf_, 0x00236D00);
+      write_32(pkt_buf_, 0x00236D00);
+      hosttime = time(nullptr);
+      write_32(pkt_buf_, (uint32_t) hosttime);
+      write_32(pkt_buf_, (uint32_t) hosttime);
+      write_32(pkt_buf_, (uint32_t) hosttime);
+      write_32(pkt_buf_, tz | dst);
+      write_32(pkt_buf_, timeset_count + 1);
+      write_32(pkt_buf_, 1);
+      write_packet_trailer(pkt_buf_);
+      write_packet_length(pkt_buf_);
+    } while (!is_crc_valid(pkt_buf_[pkt_buf_pos_ - 3], pkt_buf_[pkt_buf_pos_ - 2]));
+
+    hub->bt_send_packet(pkt_buf_, pkt_buf_pos_);
+  }
+  return true;
+}
+
+// ============================================================
+//  SMA protocol: newest entry of the user event log (last 7 days)
+// ============================================================
+
+bool SmaInverterDevice::query_latest_events(SmaBluetoothHub *hub) {
+  time_t now = time(nullptr);
+  if (now < MIN_VALID_TIME) return false;
+
+  time_t start_time = now - 7 * 86400;
+  time_t end_time = now + 86400;
+
+  do {
+    pkt_id_ = (pkt_id_ + 1) & 0x7FFF;
+    write_packet_header(pkt_buf_, 0x01, inv_data_.btAddress);
+    write_packet(pkt_buf_, 0x09, 0xE0, 0, inv_data_.SUSyID, inv_data_.Serial);
+    write_32(pkt_buf_, 0x70100200);  // UG_USER ArchiveEventData
+    write_32(pkt_buf_, (uint32_t) start_time);
+    write_32(pkt_buf_, (uint32_t) end_time);
+    write_packet_trailer(pkt_buf_);
+    write_packet_length(pkt_buf_);
+  } while (!is_crc_valid(pkt_buf_[pkt_buf_pos_ - 3], pkt_buf_[pkt_buf_pos_ - 2]));
+
+  hub->bt_send_packet(pkt_buf_, pkt_buf_pos_);
+
+  uint16_t pkt_count = 0;
+  int32_t newest_ts = 0;
+  uint16_t newest_code = 0;
+  uint16_t newest_flags = 0;
+  bool found_event = false;
+  int stale = 0;
+
+  do {
+    E_RC rc = get_packet(hub, inv_data_.btAddress, 1);
+    if (rc != E_OK || pkt_buf_pos_ < 44 || !validate_checksum()) {
+      ESP_LOGD(TAG, "[%s] Event query failed: rc=%d", mac_string_.c_str(), rc);
+      return false;
+    }
+    // A late answer to an earlier request can arrive first: skip it
+    if ((get_u16(pkt_buf_ + 27) & 0x7FFF) != pkt_id_) {
+      if (++stale > 5) return false;
+      pkt_count = 1;
+      continue;
+    }
+    pkt_count = get_u16(pkt_buf_ + 25);
+
+    for (size_t x = 41; x + sizeof(SmaEventData) <= pkt_buf_pos_ - 3; x += sizeof(SmaEventData)) {
+      SmaEventData ev;
+      memcpy(&ev, pkt_buf_ + x, sizeof(ev));
+      if (ev.date_time != 0 && ev.date_time >= newest_ts) {
+        newest_ts = ev.date_time;
+        newest_code = ev.event_code;
+        newest_flags = ev.event_flags;
+        found_event = true;
+      }
+    }
+  } while (pkt_count > 0);
+
+  if (found_event) {
+    inv_data_.LastEventCode = newest_code;
+    inv_data_.LastEventStr = lookup_event_code(newest_code, event_category(newest_flags));
+    inv_data_.FaultActive = event_is_active_fault(newest_flags);
+    ESP_LOGD(TAG, "[%s] Latest event: %u (%s), flags=0x%04X, fault_active=%d", mac_string_.c_str(),
+             newest_code, inv_data_.LastEventStr.c_str(), newest_flags, inv_data_.FaultActive);
+  }
+  return true;
+}
+
+// ============================================================
 //  SMA protocol: logoff
 // ============================================================
 
@@ -390,6 +571,10 @@ E_RC SmaInverterDevice::get_inverter_data(SmaBluetoothHub *hub, getInverterDataT
       command = 0x52000200; first = 0x00237700; last = 0x002377FF; break;
     case MeteringGridMsTotW:
       command = 0x51000200; first = 0x00463600; last = 0x004637FF; break;
+    case SpotRiso:  // IsolationFltA (0x254E) + IsolationLeakRis (0x254F)
+      command = 0x51000200; first = 0x00254E00; last = 0x00254FFF; break;
+    case GridStandard:
+      command = 0x51000200; first = 0x00671E00; last = 0x00671EFF; break;
     default:
       return E_BADARG;
   }
@@ -633,6 +818,17 @@ E_RC SmaInverterDevice::get_inverter_data_cfl(SmaBluetoothHub *hub, uint32_t com
             inv_data_.MeteringGridMsTotWOut = value32_; break;
           case MeteringGridMsTotWIn_LRI:
             inv_data_.MeteringGridMsTotWIn = value32_; break;
+          case IsolationFltA: {  // residual current, mA; 0 is a real reading, so check NaN on the raw value
+            int32_t raw = (int32_t) get_u32(recptr + 16);
+            if (!is_NaN(raw) && !is_NaN((uint32_t) raw) && raw >= 0) disp_data_.ResidualCurrent = (float) raw;
+            break;
+          }
+          case IsolationLeakRis:  // insulation resistance, Ohm
+            if (value32_ > 0) disp_data_.Riso = (float) value32_ / 1000.0f;
+            break;
+          case GridGuardCntry:
+            inv_data_.GridStandard = get_attribute(recptr, recordsize) & 0x00FFFFFF;
+            break;
           default:
             break;
         }
@@ -911,6 +1107,7 @@ bool SmaInverterDevice::publish_sensors() {
     for (auto &phase : phases_) publish_sensor(phase.active_power, 0.0f);
     for (auto &pv : pvs_) publish_sensor(pv.active_power, 0.0f);
     publish_sensor(total_ac_power_, 0.0f);
+    publish_sensor(efficiency_sensor_, 0.0f);
     return false;
   }
   bool sensors_created = !prefix.empty() && !auto_sensors_created_;
@@ -996,6 +1193,8 @@ void SmaInverterDevice::publish_sample_(const InverterData &inv_data_, const Dis
   publish_sensor(device_class_,
                  lookup_status_code(inv_data_.DeviceClass));
   publish_sensor(inverter_time_sensor_, inv_data_.InverterTimestamp);
+  publish_sensor(last_event_sensor_, inv_data_.LastEventStr);
+  if (inv_data_.GridStandard > 0) publish_sensor(grid_standard_sensor_, lookup_status_code(inv_data_.GridStandard));
   publish_sensor(mac_address_sensor_, mac_string_);
 #endif
 #ifdef USE_BINARY_SENSOR
@@ -1004,7 +1203,18 @@ void SmaInverterDevice::publish_sample_(const InverterData &inv_data_, const Dis
   if (inv_data_.GridRelay != 0) {
     publish_sensor(grid_relay_, inv_data_.GridRelay == 51);
   }
+  publish_sensor(inverter_fault_sensor_, inv_data_.FaultActive);
 #endif
+  publish_sensor(last_event_code_sensor_, (float) inv_data_.LastEventCode);
+
+  {
+    float pac = (float) inv_data_.TotalPac;
+    if (pac == 0.0f) pac = (float) (inv_data_.Pac1 + inv_data_.Pac2 + inv_data_.Pac3);
+    float eta = conversion_efficiency(pac, (float) (inv_data_.Pdc1 + inv_data_.Pdc2));
+    if (eta >= 0.0f) publish_sensor(efficiency_sensor_, eta);
+  }
+  if (disp_data_.Riso > 0.0f) publish_sensor(insulation_resistance_sensor_, disp_data_.Riso);
+  if (disp_data_.ResidualCurrent >= 0.0f) publish_sensor(residual_current_sensor_, disp_data_.ResidualCurrent);
 }
 
 void SmaInverterDevice::publish_unavailable() {
@@ -1103,6 +1313,8 @@ void SmaInverterDevice::create_auto_sensors(const std::string &prefix) {
               duration_fields, sensor::STATE_CLASS_TOTAL, 0);
   make_sensor(&total_generation_time_, "Feed-in Time",
               duration_fields, sensor::STATE_CLASS_TOTAL, 0);
+  make_sensor(&last_event_code_sensor_, "Last Event Code",
+              diag_fields, sensor::STATE_CLASS_NONE, 0);
 
   // Text sensors (diagnostic category)
 #ifdef USE_TEXT_SENSOR
@@ -1126,6 +1338,7 @@ void SmaInverterDevice::create_auto_sensors(const std::string &prefix) {
     make_ts(&device_type_, "Device Type", diag_fields);
     make_ts(&device_class_, "Device Class", diag_fields);
     make_ts(&mac_address_sensor_, "MAC Address", diag_fields);
+    make_ts(&last_event_sensor_, "Last Event", diag_fields);
   }
 #endif
 
@@ -1141,6 +1354,17 @@ void SmaInverterDevice::create_auto_sensors(const std::string &prefix) {
     App.register_binary_sensor(s);
     grid_relay_ = s;
     ESP_LOGD(TAG, "  BinarySensor 'Grid Connection' key=0x%08X", s->get_object_id_hash());
+  }
+  if (inverter_fault_sensor_ == nullptr) {
+    uint32_t fault_fields = sma_entity_fields(SMA_DC_IDX_PROBLEM, 0, SMA_ICON_IDX_ALERT, 2);
+#ifdef USE_DEVICES
+    auto *s = new DynamicBinarySensor("Fault Active", fault_fields, ha_device_);
+#else
+    auto *s = new DynamicBinarySensor("Fault Active", fault_fields);
+#endif
+    App.register_binary_sensor(s);
+    inverter_fault_sensor_ = s;
+    ESP_LOGD(TAG, "  BinarySensor 'Fault Active' key=0x%08X", s->get_object_id_hash());
   }
 #endif
 

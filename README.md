@@ -10,6 +10,8 @@ ESPHome external component for reading data from SMA solar inverters via Bluetoo
 - **Persistent discovery** — discovered inverter MACs are cached in NVS flash and survive reboots (including overnight when inverters are off)
 - **Smart password handling** — configurable default password list, per-inverter overrides, auto-caching of working passwords
 - **Full sensor set** — AC/DC power, voltage, current, frequency, energy, temperature, status
+- **Inverter clock sync** — once a day the inverter clock is set from the ESP's SNTP time when it is off by more than 60 s (also repairs inverters whose RTC was reset by a dead backup battery)
+- **Event log / fault reporting** — newest entry of the inverter's event log and an active-fault flag
 - **Auto-sensor creation** — discovered inverters automatically get all sensors named by MAC address
 - **Zero-config mode** — just add `sma_bluetooth:` and it works
 
@@ -136,6 +138,10 @@ sma_bluetooth:
 | `bt_signal_strength` | % | Bluetooth signal |
 | `today_generation_time` | h | Operating time |
 | `total_generation_time` | h | Feed-in time |
+| `last_event_code` | — | Code of the newest event-log entry (diagnostic) |
+| `efficiency` | % | AC/DC conversion efficiency (only published with ≥ 100 W DC; 0 while not feeding) |
+| `insulation_resistance` | kΩ | PV array insulation resistance (Riso), if the inverter reports it |
+| `residual_current` | mA | Residual / leakage current, if the inverter reports it |
 
 ### Text Sensor Platform
 
@@ -148,12 +154,15 @@ sma_bluetooth:
 | `device_class` | Device class |
 | `mac_address` | Bluetooth MAC address |
 | `inverter_time` | Inverter clock |
+| `last_event` | Newest event-log entry as text, e.g. `Time adjusted / new time` |
+| `grid_standard` | Configured country / grid standard (e.g. `[DE] VDE-AR-N4105`), read once, if the inverter reports it |
 
 ### Binary Sensor Platform
 
 | Key | Description |
 |-----|-------------|
 | `grid_relay` | Grid relay state (on = closed) |
+| `inverter_fault` | On while the newest event-log entry is an incoming error |
 
 ## How It Works
 
@@ -164,6 +173,15 @@ The ESP32 can only maintain one Bluetooth Classic SPP connection at a time. This
 ```
 
 A full cycle for 3 inverters takes ~45-60 seconds.
+
+With `dynamic_interval: true` on the sensor platform, an inverter is polled at its `update_interval` only while it feeds more than 50 W; otherwise every 2× the interval, but at least every 5 minutes (dawn, dusk, overcast days).
+
+Insulation resistance, residual current and grid standard are not available on every model (for example the SB x000TL-20/-21 answer these queries with an error). The queries are treated as optional, and the sensors simply stay `unknown`.
+
+Besides the measurements, each poll also:
+
+- **sets the inverter clock** once per day (as soon as SNTP time is valid) when it differs by more than 60 s. Differences over a year are treated as a bad read and skipped, unless the inverter clock is before 2020, which means its RTC was reset. An invalid inverter time zone (`0x88888888`) is replaced by the ESP's standard-time offset, because the inverter ignores a set-time request that carries it.
+- **reads the user event log** for the last 7 days every 4th cycle, or every cycle while a fault is active. The newest entry feeds `last_event` / `last_event_code`; `inverter_fault` is on while that entry is an incoming error (category 2, type 0).
 
 ### Discovery and Persistence
 

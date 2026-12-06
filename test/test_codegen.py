@@ -37,17 +37,19 @@ class CodegenTests(unittest.TestCase):
         return (source / "esphome/core/defines.h").read_text(), (source / "main.cpp").read_text()
 
     def test_capacities(self):
-        for fixture, devices, sensors in [
-            ("automatic.yaml", 3, 69),
-            ("manual.yaml", 3, 73),
-            ("subdevices.yaml", 4, 70),
+        # max_devices=3 reserves 24 sensors, 7 text and 2 binary sensors per inverter;
+        # manual.yaml adds explicit entities on top (4 sensors, 2 text, 1 binary).
+        for fixture, devices, sensors, texts, binaries in [
+            ("automatic.yaml", 3, 72, 21, 6),
+            ("manual.yaml", 3, 80, 23, 7),
+            ("subdevices.yaml", 4, 73, 21, 6),
         ]:
             with self.subTest(fixture=fixture):
                 defines, main = self.generate(fixture)
                 self.assertEqual(re.findall(r"^#define ESPHOME_DEVICE_COUNT (\d+)$", defines, re.M), [str(devices)])
                 self.assertIn(f"#define ESPHOME_ENTITY_SENSOR_COUNT {sensors}\n", defines)
-                self.assertIn("#define ESPHOME_ENTITY_TEXT_SENSOR_COUNT 18\n", defines)
-                self.assertIn("#define ESPHOME_ENTITY_BINARY_SENSOR_COUNT 3\n", defines)
+                self.assertIn(f"#define ESPHOME_ENTITY_TEXT_SENSOR_COUNT {texts}\n", defines)
+                self.assertIn(f"#define ESPHOME_ENTITY_BINARY_SENSOR_COUNT {binaries}\n", defines)
                 self.assertIn("sma_hub->set_max_devices(3);", main)
                 self.assertNotIn("SMA_DC_IDX_SIGNAL_STRENGTH", defines)
                 if fixture == "manual.yaml":

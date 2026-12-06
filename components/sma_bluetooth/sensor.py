@@ -49,6 +49,11 @@ CONF_BT_SIGNAL_STRENGTH = "bt_signal_strength"
 CONF_TODAY_GENERATION_TIME = "today_generation_time"
 CONF_TOTAL_GENERATION_TIME = "total_generation_time"
 CONF_WAKEUP_TIME = "wakeup_time"
+CONF_LAST_EVENT_CODE = "last_event_code"
+CONF_EFFICIENCY = "efficiency"
+CONF_INSULATION_RESISTANCE = "insulation_resistance"
+CONF_RESIDUAL_CURRENT = "residual_current"
+CONF_DYNAMIC_INTERVAL = "dynamic_interval"
 
 ICON_CURRENT_DC = "mdi:current-dc"
 ICON_SINE_WAVE = "mdi:sine-wave"
@@ -123,6 +128,7 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_PASSWORD): cv.string,
         cv.Optional(CONF_NAME_PREFIX, default=""): cv.string,
         cv.Optional("update_interval", default="60s"): cv.positive_time_period_seconds,
+        cv.Optional(CONF_DYNAMIC_INTERVAL, default=False): cv.boolean,
         cv.Optional(CONF_PHASE_A): PHASE_SCHEMA,
         cv.Optional(CONF_PHASE_B): PHASE_SCHEMA,
         cv.Optional(CONF_PHASE_C): PHASE_SCHEMA,
@@ -180,6 +186,32 @@ CONFIG_SCHEMA = cv.Schema(
             icon=ICON_CLOCK,
             device_class=DEVICE_CLASS_TIMESTAMP,
         ),
+        cv.Optional(CONF_LAST_EVENT_CODE): sensor.sensor_schema(
+            icon="mdi:numeric",
+            accuracy_decimals=0,
+            entity_category="diagnostic",
+        ),
+        cv.Optional(CONF_EFFICIENCY): sensor.sensor_schema(
+            unit_of_measurement=UNIT_PERCENT,
+            icon="mdi:percent-outline",
+            accuracy_decimals=1,
+            state_class=STATE_CLASS_MEASUREMENT,
+        ),
+        cv.Optional(CONF_INSULATION_RESISTANCE): sensor.sensor_schema(
+            unit_of_measurement="kΩ",
+            icon="mdi:shield-alert-outline",
+            accuracy_decimals=0,
+            state_class=STATE_CLASS_MEASUREMENT,
+            entity_category="diagnostic",
+        ),
+        cv.Optional(CONF_RESIDUAL_CURRENT): sensor.sensor_schema(
+            unit_of_measurement="mA",
+            icon=ICON_SINE_WAVE,
+            accuracy_decimals=0,
+            device_class=DEVICE_CLASS_CURRENT,
+            state_class=STATE_CLASS_MEASUREMENT,
+            entity_category="diagnostic",
+        ),
     }
 )
 
@@ -201,6 +233,7 @@ async def to_code(config):
             config["update_interval"].total_milliseconds
         )
     )
+    cg.add(var.set_dynamic_interval(config[CONF_DYNAMIC_INTERVAL]))
 
     cg.add(hub.register_device(var))
 
@@ -241,6 +274,19 @@ async def to_code(config):
     if CONF_WAKEUP_TIME in config:
         sens = await sensor.new_sensor(config[CONF_WAKEUP_TIME])
         cg.add(var.set_wakeup_time_sensor(sens))
+
+    if CONF_LAST_EVENT_CODE in config:
+        sens = await sensor.new_sensor(config[CONF_LAST_EVENT_CODE])
+        cg.add(var.set_last_event_code_sensor(sens))
+
+    for key, setter in [
+        (CONF_EFFICIENCY, "set_efficiency_sensor"),
+        (CONF_INSULATION_RESISTANCE, "set_insulation_resistance_sensor"),
+        (CONF_RESIDUAL_CURRENT, "set_residual_current_sensor"),
+    ]:
+        if key in config:
+            sens = await sensor.new_sensor(config[key])
+            cg.add(getattr(var, setter)(sens))
 
     # Phase sensors
     for i, phase in enumerate([CONF_PHASE_A, CONF_PHASE_B, CONF_PHASE_C]):
