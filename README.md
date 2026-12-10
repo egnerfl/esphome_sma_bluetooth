@@ -10,6 +10,9 @@ ESPHome external component for reading data from SMA solar inverters via Bluetoo
 - **Persistent discovery** — discovered inverter MACs are cached in NVS flash and survive reboots (including overnight when inverters are off)
 - **Smart password handling** — configurable default password list, per-inverter overrides, auto-caching of working passwords
 - **Full sensor set** — AC/DC power, voltage, current, frequency, energy, temperature, status
+- **Inverter clock sync** — once a day the inverter clock is set from the ESP's SNTP time when it is off by more than 60 s (also repairs inverters whose RTC was reset by a dead backup battery)
+- **Event log / fault reporting** — newest entry of the inverter's event log and an active-fault flag
+- **Archive export (opt-in)** — download the inverter's stored 5-minute data, daily yields and event log as CSV over HTTP
 - **Auto-sensor creation** — discovered inverters automatically get all sensors named by MAC address
 - **Zero-config mode** — just add `sma_bluetooth:` and it works
 
@@ -107,6 +110,7 @@ esp32:
 | `query_delay` | `200ms` | Delay between data queries to one inverter |
 | `inter_inverter_delay` | `5s` | Delay between polling different inverters |
 | `max_devices` | `10` | Max number of inverters (reserves memory for sensors) |
+| `history_server` | (off) | Opt-in archive export over HTTP, see below |
 
 ### `max_devices`
 
@@ -116,6 +120,51 @@ Controls how much memory is pre-allocated for runtime-created sensors. Each inve
 sma_bluetooth:
   max_devices: 20
 ```
+
+### `history_server` (archive export)
+
+SMA inverters keep their own archives: 5-minute energy readings for the last
+few months, daily lifetime totals for years, and the user event log. With
+`history_server` the ESP serves them as CSV, for example to backfill Home
+Assistant or InfluxDB after installing the ESP, to compare against the utility
+meter, or to document faults.
+
+```yaml
+sma_bluetooth:
+  history_server:
+    port: 8234  # default
+```
+
+Without this block no server task is started and no port is opened.
+
+| Request | Returns |
+|---------|---------|
+| `GET /history?days=N` | 5-minute data of the last N days (1–180, `all` = 120): `timestamp,datetime,inverter_mac,total_kwh,power_w` |
+| `GET /history?from=EPOCH&to=EPOCH` | 5-minute data for a time window |
+| `GET /history?type=daily&years=N` | Daily lifetime totals (default 4 years, `all` = since 2000), or `&start_year=YYYY`: `timestamp,date,inverter_mac,total_kwh,day_kwh` |
+| `GET /history?type=events` | User event log, default the last 400 days, or `&from=EPOCH&to=EPOCH`: `timestamp,datetime,inverter_mac,entry_id,event_code,flags,category,type,group,tag,description` |
+
+Add `&mac=AA:BB:CC:DD:EE:FF` to export one inverter only; otherwise all
+inverters are exported one after the other.
+
+```bash
+curl -o daily.csv 'http://sma-reader.local:8234/history?type=daily&years=all'
+```
+
+Notes:
+
+- Polling pauses while an export runs. Large exports (many days of 5-minute
+  data, many years of daily totals) take several minutes per inverter, so use
+  a generous client timeout (e.g. `curl -m 900`).
+- Requests are refused (HTTP 503) while the ESP clock is not synchronized or
+  polling is paused with `set_paused()`. Inverters that are off (at night)
+  show up as a `# … connect/logon failed` line.
+- `from`/`to` are epoch seconds **in the inverter's clock**, and timestamps are
+  exported as the inverter stores them. This lets you read out inverters whose
+  clock is wrong, for example records dated 2001 after an RTC reset.
+- Lines starting with `#` are status comments (e.g. `pandas.read_csv(..., comment="#")`).
+- There is no authentication, the same as the ESPHome web server without a
+  password. Only enable it on a trusted network.
 
 ## Available Sensors
 
@@ -136,6 +185,7 @@ sma_bluetooth:
 | `bt_signal_strength` | % | Bluetooth signal |
 | `today_generation_time` | h | Operating time |
 | `total_generation_time` | h | Feed-in time |
+| `last_event_code` | — | Code of the newest event-log entry (diagnostic) |
 
 ### Text Sensor Platform
 
@@ -148,12 +198,14 @@ sma_bluetooth:
 | `device_class` | Device class |
 | `mac_address` | Bluetooth MAC address |
 | `inverter_time` | Inverter clock |
+| `last_event` | Newest event-log entry as text, e.g. `Time adjusted / new time` |
 
 ### Binary Sensor Platform
 
 | Key | Description |
 |-----|-------------|
 | `grid_relay` | Grid relay state (on = closed) |
+| `inverter_fault` | On while the newest event-log entry is an incoming error |
 
 ## How It Works
 
@@ -164,6 +216,11 @@ The ESP32 can only maintain one Bluetooth Classic SPP connection at a time. This
 ```
 
 A full cycle for 3 inverters takes ~45-60 seconds.
+
+Besides the measurements, each poll also:
+
+- **sets the inverter clock** once per day (as soon as SNTP time is valid) when it differs by more than 60 s. Differences over a year are treated as a bad read and skipped, unless the inverter clock is before 2020, which means its RTC was reset. An invalid inverter time zone (`0x88888888`) is replaced by the ESP's standard-time offset, because the inverter ignores a set-time request that carries it.
+- **reads the user event log** for the last 7 days every 4th cycle, or every cycle while a fault is active. The newest entry feeds `last_event` / `last_event_code`; `inverter_fault` is on while that entry is an incoming error (category 2, type 0).
 
 ### Discovery and Persistence
 

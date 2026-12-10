@@ -16,6 +16,7 @@
 #include "esphome/core/device.h"
 #endif
 
+#include <functional>
 #include <string>
 #include <atomic>
 #include "freertos/FreeRTOS.h"
@@ -109,6 +110,15 @@ class SmaInverterDevice {
   // Called by hub's BT task — full poll cycle
   bool poll(SmaBluetoothHub *hub);
 
+#ifdef USE_SMA_HISTORY_SERVER
+  // Archive export (history_server). Called by the hub's BT task; each opens
+  // its own session, writes CSV rows to the client socket and disconnects.
+  // Returns false only when the client has closed the connection.
+  bool stream_spot_history(SmaBluetoothHub *hub, int sock, time_t from, time_t to);
+  bool stream_daily_history(SmaBluetoothHub *hub, int sock, int start_year, int end_year);
+  bool stream_event_log(SmaBluetoothHub *hub, int sock, time_t from, time_t to);
+#endif
+
   // Called from main loop to publish cached data to ESPHome sensors
   // Returns true if new auto-sensors were just created (caller should reboot)
   bool publish_sensors();
@@ -168,6 +178,7 @@ class SmaInverterDevice {
   void set_today_generation_time_sensor(sensor::Sensor *s) { today_generation_time_ = s; }
   void set_total_generation_time_sensor(sensor::Sensor *s) { total_generation_time_ = s; }
   void set_wakeup_time_sensor(sensor::Sensor *s) { wakeup_time_ = s; }
+  void set_last_event_code_sensor(sensor::Sensor *s) { last_event_code_sensor_ = s; }
 #ifdef USE_TEXT_SENSOR
   void set_inverter_status_sensor(text_sensor::TextSensor *s) { status_text_sensor_ = s; }
   void set_serial_number_sensor(text_sensor::TextSensor *s) { serial_number_ = s; }
@@ -175,9 +186,11 @@ class SmaInverterDevice {
   void set_device_type_sensor(text_sensor::TextSensor *s) { device_type_ = s; }
   void set_device_class_sensor(text_sensor::TextSensor *s) { device_class_ = s; }
   void set_inverter_time_sensor(text_sensor::TextSensor *s) { inverter_time_sensor_ = s; }
+  void set_last_event_sensor(text_sensor::TextSensor *s) { last_event_sensor_ = s; }
 #endif
 #ifdef USE_BINARY_SENSOR
   void set_grid_relay_sensor(binary_sensor::BinarySensor *s) { grid_relay_ = s; }
+  void set_inverter_fault_sensor(binary_sensor::BinarySensor *s) { inverter_fault_sensor_ = s; }
 #endif
 
  protected:
@@ -190,6 +203,22 @@ class SmaInverterDevice {
   E_RC get_packet(SmaBluetoothHub *hub, const uint8_t exp_addr[6], int wait4_command,
                   uint32_t timeout_ms = 10000);
   bool get_bt_signal_strength(SmaBluetoothHub *hub);
+  bool sync_inverter_time(SmaBluetoothHub *hub);
+  bool query_latest_events(SmaBluetoothHub *hub);
+
+  // SPP connect + init + logon with the password handling of poll().
+  // On failure the connection is already closed.
+  bool connect_and_logon_(SmaBluetoothHub *hub);
+
+#ifdef USE_SMA_HISTORY_SERVER
+  // Sends one archive request and calls on_record for every record of
+  // record_size bytes in the answer. on_record returns false to abort
+  // (client gone). Returns false if the inverter never answered or on abort.
+  bool query_archive_(SmaBluetoothHub *hub, uint32_t command, time_t from, time_t to, size_t record_size,
+                      const std::function<bool(const uint8_t *)> &on_record);
+  bool open_export_session_(SmaBluetoothHub *hub, int sock);
+  void close_export_session_(SmaBluetoothHub *hub);
+#endif
 
   // Packet building helpers
   void write_packet_header(uint8_t *buf, uint16_t control, const uint8_t *dest);
@@ -285,6 +314,7 @@ class SmaInverterDevice {
   sensor::Sensor *today_generation_time_{nullptr};
   sensor::Sensor *total_generation_time_{nullptr};
   sensor::Sensor *wakeup_time_{nullptr};
+  sensor::Sensor *last_event_code_sensor_{nullptr};
 
 #ifdef USE_TEXT_SENSOR
   text_sensor::TextSensor *status_text_sensor_{nullptr};
@@ -294,11 +324,17 @@ class SmaInverterDevice {
   text_sensor::TextSensor *device_class_{nullptr};
   text_sensor::TextSensor *inverter_time_sensor_{nullptr};
   text_sensor::TextSensor *mac_address_sensor_{nullptr};
+  text_sensor::TextSensor *last_event_sensor_{nullptr};
 #endif
 
 #ifdef USE_BINARY_SENSOR
   binary_sensor::BinarySensor *grid_relay_{nullptr};
+  binary_sensor::BinarySensor *inverter_fault_sensor_{nullptr};
 #endif
+
+  // RTC sync / event log state (BT task only)
+  uint8_t last_time_sync_day_{0};
+  uint8_t event_query_counter_{0};
 
   // Flag: auto-sensors created (to avoid duplicating)
   std::atomic<bool> auto_sensors_created_{false};

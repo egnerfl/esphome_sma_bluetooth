@@ -4,6 +4,8 @@ packages:
 sma_bluetooth:
   discovery: false
   inverters: !remove
+  history_server:
+    port: 8234
 
 sensor:
   - platform: sma_bluetooth
@@ -20,3 +22,19 @@ sensor:
       name: Manual signal
     energy_production_day:
       name: Manual daily energy
+    last_event_code:
+      name: Manual last event code
+
+text_sensor:
+  - platform: sma_bluetooth
+    sma_bluetooth_id: sma_hub
+    mac_address: "00:80:25:AA:BB:01"
+    last_event:
+      name: Manual last event
+
+binary_sensor:
+  - platform: sma_bluetooth
+    sma_bluetooth_id: sma_hub
+    mac_address: "00:80:25:AA:BB:01"
+    inverter_fault:
+      name: Manual inverter fault

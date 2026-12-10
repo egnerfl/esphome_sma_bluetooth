@@ -3,6 +3,7 @@
 /* MIT License — based on work by Lupo135, darrylb123, keerekeerweere */
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <string>
@@ -221,6 +222,10 @@ struct InverterData {
   uint32_t DeviceType{0};
   uint32_t DeviceClass{0};
   std::string InverterTimestamp;
+  // Newest entry of the user event log (set by the BT task, published from the snapshot)
+  uint16_t LastEventCode{0};
+  std::string LastEventStr{"None"};
+  bool FaultActive{false};
 
   // Bitmask tracking which data categories were actually read this cycle.
   // Prevents publishing zero-initialized values that were never received.
@@ -741,6 +746,244 @@ inline std::string lookup_status_code(uint32_t code) {
     if (STATUS_CODES[i].code == code) return std::string(STATUS_CODES[i].message);
   }
   return "Code " + std::to_string(code);
+}
+
+// ---------------------------------------------------------------------------
+//  User event log record (ArchiveEventData 0x70100200), layout as in SBFspot
+// ---------------------------------------------------------------------------
+#pragma pack(push, 1)
+struct SmaEventData {
+  int32_t  date_time;
+  uint16_t entry_id;
+  uint16_t susy_id;
+  uint32_t ser_no;
+  uint16_t event_code;
+  uint16_t event_flags;
+  uint32_t group;
+  uint32_t ulong1;
+  uint32_t tag;
+  uint32_t counter;
+  char     args[16];
+};
+#pragma pack(pop)
+static_assert(sizeof(SmaEventData) == 48, "SmaEventData must match the 48-byte wire record");
+
+struct EventCodeEntry {
+  uint16_t code;
+  const char *description;
+};
+
+static const EventCodeEntry EVENT_CODE_TABLE[] = {
+    {0, "No Event"},
+    {8, "Waiting for grid voltage / Grid failure"},
+    {33, "Unstable operation (DC side)"},
+    {35, "Insulation resistance (Riso)"},
+    {38, "Overcurrent"},
+    {39, "Waiting for DC start conditions"},
+    {10010, "Restart diagnosis system"},
+    {10104, "Parameter 'Set user password' set successfully"},
+    {10105, "Setting parameter 'Set user password' failed"},
+    {10108, "Time adjusted / old time"},
+    {10109, "Time adjusted / new time"},
+};
+static const size_t EVENT_CODE_TABLE_SIZE = sizeof(EVENT_CODE_TABLE) / sizeof(EVENT_CODE_TABLE[0]);
+
+// Event flags: bits 14-15 = category (0 info, 1 warning, 2 error), bits 0-2 = type (0 = incoming)
+inline uint8_t event_category(uint16_t flags) { return (flags >> 14) & 3; }
+inline uint8_t event_type(uint16_t flags) { return flags & 7; }
+inline bool event_is_active_fault(uint16_t flags) {
+  return event_category(flags) == 2 && event_type(flags) == 0;
+}
+
+inline std::string lookup_event_code(uint16_t code, uint8_t category = 0) {
+  for (size_t i = 0; i < EVENT_CODE_TABLE_SIZE; i++) {
+    if (EVENT_CODE_TABLE[i].code == code) return std::string(EVENT_CODE_TABLE[i].description);
+  }
+  const char *cat_str = (category == 2) ? "Error" : (category == 1) ? "Warning" : "Info";
+  return std::string(cat_str) + " " + std::to_string(code);
+}
+
+// ---------------------------------------------------------------------------
+//  On-demand archive export (history_server)
+// ---------------------------------------------------------------------------
+
+// Archive record of ArchiveDayData (0x70000200, 5-minute) and
+// ArchiveMonthData (0x70200200, daily): u32 timestamp + u64 lifetime Wh.
+static const size_t ARCHIVE_RECORD_SIZE = 12;
+
+struct ArchiveRecord {
+  time_t time;
+  uint64_t wh;
+};
+
+// Returns false for empty slots (timestamp 0 or NaN counter).
+inline bool parse_archive_record(const uint8_t *p, ArchiveRecord &rec) {
+  rec.time = (time_t) get_u32(p);
+  rec.wh = get_u64(p + 4);
+  return rec.time != 0 && !is_NaN(rec.wh);
+}
+
+// Average power between two consecutive 5-minute records. 0 when there is no
+// usable previous record, the counter went backwards, or the gap is not
+// 1..15 minutes (archive holes would otherwise smear energy over hours).
+inline float archive_average_power_w(uint64_t prev_wh, time_t prev_time, uint64_t wh, time_t time) {
+  if (prev_wh == 0 || prev_time == 0 || wh < prev_wh || time <= prev_time) return 0.0f;
+  int64_t dt = (int64_t) (time - prev_time);
+  if (dt < 60 || dt > 900) return 0.0f;
+  return (float) (wh - prev_wh) * (3600.0f / (float) dt);
+}
+
+enum class HistoryKind : uint8_t { NONE, SPOT_5MIN, DAILY_TOTALS, EVENTS };
+
+struct HistoryRequest {
+  HistoryKind kind{HistoryKind::NONE};
+  char mac[18]{};    // "AA:BB:CC:DD:EE:FF", empty = every inverter
+  time_t from{0};    // spot / events window, epoch s in the inverter's clock
+  time_t to{0};
+  int start_year{0};  // daily totals
+  int end_year{0};
+};
+
+static const int HISTORY_MAX_DAYS = 180;
+static const int HISTORY_ALL_DAYS = 120;      // the 5-minute archive holds roughly 2-3 months
+static const int HISTORY_DEFAULT_YEARS = 4;
+static const int HISTORY_MIN_YEAR = 2000;     // inverters with a reset RTC log around 2000/2001
+static const time_t HISTORY_EVENT_DEFAULT_SPAN = (time_t) 400 * 86400;
+
+// Copies the value of `key` from a query string ("a=1&b=2", no leading '?')
+// into out. Returns false if the key is missing or the value does not fit.
+inline bool history_query_param(const char *query, size_t query_len, const char *key, char *out,
+                                size_t out_size) {
+  size_t key_len = strlen(key);
+  size_t pos = 0;
+  while (pos < query_len) {
+    size_t end = pos;
+    while (end < query_len && query[end] != '&') end++;
+    if (end - pos > key_len && strncmp(query + pos, key, key_len) == 0 && query[pos + key_len] == '=') {
+      size_t vlen = end - pos - key_len - 1;
+      if (vlen >= out_size) return false;
+      memcpy(out, query + pos + key_len + 1, vlen);
+      out[vlen] = '\0';
+      return true;
+    }
+    pos = end + 1;
+  }
+  return false;
+}
+
+// Strict decimal integer (optional leading '-'); false on anything else.
+inline bool history_parse_int(const char *s, long long &value) {
+  if (*s == '\0') return false;
+  char *end = nullptr;
+  value = strtoll(s, &end, 10);
+  return end != nullptr && *end == '\0';
+}
+
+// Parses the request line of an HTTP request for the archive export:
+//   GET /history[?days=N|all][&from=EPOCH][&to=EPOCH][&mac=..]        5-minute data
+//   GET /history?type=daily[&years=N|all|&start_year=YYYY][&mac=..]   daily totals
+//   GET /history?type=events[&from=EPOCH][&to=EPOCH][&mac=..]         user event log
+// `now` and `current_year` come from the ESP clock. Returns false (kind NONE)
+// for any other path or for invalid parameters.
+inline bool parse_history_request(const char *req, time_t now, int current_year, HistoryRequest &out) {
+  out = HistoryRequest{};
+  static const char PREFIX[] = "GET /history";
+  const size_t prefix_len = sizeof(PREFIX) - 1;
+  if (strncmp(req, PREFIX, prefix_len) != 0) return false;
+  const char *p = req + prefix_len;
+  if (*p != '?' && *p != ' ' && *p != '\r' && *p != '\n' && *p != '\0') return false;
+
+  const char *query = (*p == '?') ? p + 1 : p;
+  size_t query_len = 0;
+  if (*p == '?') {
+    while (query[query_len] != '\0' && query[query_len] != ' ' && query[query_len] != '\r' &&
+           query[query_len] != '\n')
+      query_len++;
+  }
+
+  char val[24];
+  long long num = 0;
+
+  if (history_query_param(query, query_len, "mac", val, sizeof(val))) {
+    if (strlen(val) != 17) return false;
+    memcpy(out.mac, val, 18);
+  }
+
+  time_t from = 0, to = 0;
+  if (history_query_param(query, query_len, "from", val, sizeof(val))) {
+    if (!history_parse_int(val, num) || num <= 0) return false;
+    from = (time_t) num;
+  }
+  if (history_query_param(query, query_len, "to", val, sizeof(val))) {
+    if (!history_parse_int(val, num) || num <= 0) return false;
+    to = (time_t) num;
+  }
+
+  HistoryKind kind = HistoryKind::SPOT_5MIN;
+  if (history_query_param(query, query_len, "type", val, sizeof(val))) {
+    if (strcmp(val, "daily") == 0) {
+      kind = HistoryKind::DAILY_TOTALS;
+    } else if (strcmp(val, "events") == 0) {
+      kind = HistoryKind::EVENTS;
+    } else if (strcmp(val, "spot") != 0) {
+      return false;
+    }
+  }
+
+  if (kind == HistoryKind::SPOT_5MIN) {
+    int days = 1;
+    if (history_query_param(query, query_len, "days", val, sizeof(val))) {
+      if (strcmp(val, "all") == 0) {
+        days = HISTORY_ALL_DAYS;
+      } else if (history_parse_int(val, num) && num >= 1) {
+        days = num > HISTORY_MAX_DAYS ? HISTORY_MAX_DAYS : (int) num;
+      } else {
+        return false;
+      }
+    }
+    if (from > 0) {
+      // Explicit window (useful when the inverter clock is wrong): taken as is
+      if (to <= from) to = from + (time_t) days * 86400;
+    } else {
+      // Last N days up to now, starting at local midnight
+      time_t start = now - (time_t) days * 86400;
+      struct tm tm_start {};
+      localtime_r(&start, &tm_start);
+      tm_start.tm_hour = 0;
+      tm_start.tm_min = 0;
+      tm_start.tm_sec = 0;
+      tm_start.tm_isdst = -1;
+      from = mktime(&tm_start);
+      to = now;
+    }
+  } else if (kind == HistoryKind::EVENTS) {
+    if (to <= 0) to = now + 86400;
+    if (from <= 0) from = to - HISTORY_EVENT_DEFAULT_SPAN;
+    if (to <= from) return false;
+  } else {
+    int start_year = current_year - HISTORY_DEFAULT_YEARS;
+    if (history_query_param(query, query_len, "start_year", val, sizeof(val))) {
+      if (!history_parse_int(val, num)) return false;
+      start_year = (int) num;
+    } else if (history_query_param(query, query_len, "years", val, sizeof(val))) {
+      if (strcmp(val, "all") == 0) {
+        start_year = HISTORY_MIN_YEAR;
+      } else if (history_parse_int(val, num) && num >= 0) {
+        start_year = current_year - (int) (num > 100 ? 100 : num);
+      } else {
+        return false;
+      }
+    }
+    if (start_year < HISTORY_MIN_YEAR) start_year = HISTORY_MIN_YEAR;
+    if (start_year > current_year) start_year = current_year;
+    out.start_year = start_year;
+    out.end_year = current_year;
+  }
+
+  out.kind = kind;
+  out.from = from;
+  out.to = to;
+  return true;
 }
 
 // Query type tables — which data types to query in each cycle

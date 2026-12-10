@@ -1,6 +1,6 @@
 import esphome.codegen as cg
 import esphome.config_validation as cv
-from esphome.const import CONF_ID
+from esphome.const import CONF_ID, CONF_PORT
 from esphome.core import CORE, coroutine_with_priority
 from esphome.core.entity_helpers import (
     register_device_class,
@@ -26,8 +26,15 @@ CONF_MAC_ADDRESS = "mac_address"
 CONF_PASSWORD = "password"
 CONF_NAME = "name"
 CONF_MAX_DEVICES = "max_devices"
+CONF_HISTORY_SERVER = "history_server"
 
 InverterConfig = sma_bluetooth_ns.struct("InverterConfig")
+
+HISTORY_SERVER_SCHEMA = cv.Schema(
+    {
+        cv.Optional(CONF_PORT, default=8234): cv.port,
+    }
+)
 
 INVERTER_CONFIG_SCHEMA = cv.Schema(
     {
@@ -48,6 +55,8 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_PASSWORDS): cv.ensure_list(cv.string),
         cv.Optional(CONF_INVERTERS): cv.ensure_list(INVERTER_CONFIG_SCHEMA),
         cv.Optional(CONF_MAX_DEVICES, default=10): cv.int_range(min=1, max=50),
+        # Opt-in archive export over HTTP: no task, no open port unless set
+        cv.Optional(CONF_HISTORY_SERVER): HISTORY_SERVER_SCHEMA,
     }
 ).extend(cv.COMPONENT_SCHEMA)
 
@@ -80,6 +89,10 @@ async def to_code(config):
             config[CONF_INTER_INVERTER_DELAY].total_milliseconds
         )
     )
+
+    if CONF_HISTORY_SERVER in config:
+        cg.add_define("USE_SMA_HISTORY_SERVER")
+        cg.add(var.set_history_port(config[CONF_HISTORY_SERVER][CONF_PORT]))
 
     if CONF_PASSWORDS in config:
         for pw in config[CONF_PASSWORDS]:
@@ -119,12 +132,12 @@ async def to_code(config):
     CORE.add_job(reserve_devices, max_devices)
 
     # Reserve StaticVector capacity for runtime-created entities.
-    # Autodiscovery creates 23 sensors + 6 text + 1 binary per inverter.
-    for _ in range(23 * max_devices):
+    # Autodiscovery creates 24 sensors + 7 text + 2 binary per inverter.
+    for _ in range(24 * max_devices):
         CORE.register_platform_component("sensor", None)
-    for _ in range(6 * max_devices):
+    for _ in range(7 * max_devices):
         CORE.register_platform_component("text_sensor", None)
-    for _ in range(1 * max_devices):
+    for _ in range(2 * max_devices):
         CORE.register_platform_component("binary_sensor", None)
 
     # Register entity metadata strings for runtime-created sensors.
@@ -140,6 +153,7 @@ async def to_code(config):
     cg.add_define("SMA_DC_IDX_TEMPERATURE", register_device_class("temperature"))
     cg.add_define("SMA_DC_IDX_FREQUENCY", register_device_class("frequency"))
     cg.add_define("SMA_DC_IDX_DURATION", register_device_class("duration"))
+    cg.add_define("SMA_DC_IDX_PROBLEM", register_device_class("problem"))
 
     # Units of measurement
     cg.add_define("SMA_UOM_IDX_W", register_unit_of_measurement("W"))
@@ -159,6 +173,7 @@ async def to_code(config):
     cg.add_define("SMA_ICON_IDX_TIMER", register_icon("mdi:timer-outline"))
     cg.add_define("SMA_ICON_IDX_RELAY", register_icon("mdi:electric-switch"))
     cg.add_define("SMA_ICON_IDX_SOLAR", register_icon("mdi:solar-power"))
+    cg.add_define("SMA_ICON_IDX_ALERT", register_icon("mdi:alert-circle"))
 
     # Enable entity metadata features
     cg.add_define("USE_ENTITY_DEVICE_CLASS")

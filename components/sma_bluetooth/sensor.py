@@ -49,6 +49,7 @@ CONF_BT_SIGNAL_STRENGTH = "bt_signal_strength"
 CONF_TODAY_GENERATION_TIME = "today_generation_time"
 CONF_TOTAL_GENERATION_TIME = "total_generation_time"
 CONF_WAKEUP_TIME = "wakeup_time"
+CONF_LAST_EVENT_CODE = "last_event_code"
 
 ICON_CURRENT_DC = "mdi:current-dc"
 ICON_SINE_WAVE = "mdi:sine-wave"
@@ -180,6 +181,11 @@ CONFIG_SCHEMA = cv.Schema(
             icon=ICON_CLOCK,
             device_class=DEVICE_CLASS_TIMESTAMP,
         ),
+        cv.Optional(CONF_LAST_EVENT_CODE): sensor.sensor_schema(
+            icon="mdi:numeric",
+            accuracy_decimals=0,
+            entity_category="diagnostic",
+        ),
     }
 )
 
@@ -241,6 +247,10 @@ async def to_code(config):
     if CONF_WAKEUP_TIME in config:
         sens = await sensor.new_sensor(config[CONF_WAKEUP_TIME])
         cg.add(var.set_wakeup_time_sensor(sens))
+
+    if CONF_LAST_EVENT_CODE in config:
+        sens = await sensor.new_sensor(config[CONF_LAST_EVENT_CODE])
+        cg.add(var.set_last_event_code_sensor(sens))
 
     # Phase sensors
     for i, phase in enumerate([CONF_PHASE_A, CONF_PHASE_B, CONF_PHASE_C]):

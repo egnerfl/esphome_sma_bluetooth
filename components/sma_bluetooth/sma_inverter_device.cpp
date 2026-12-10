@@ -53,6 +53,104 @@ bool SmaInverterDevice::poll(SmaBluetoothHub *hub) {
   if (data_mutex_ == nullptr) return false;
   if (hub->should_stop()) return false;
   inv_data_.data_received = 0;
+  if (!connect_and_logon_(hub)) return false;
+
+  E_RC rc = E_OK;
+
+  // Query once-types (TypeLabel, SoftwareVersion)
+  for (int i = 0; i < NUM_ONCE_TYPES; i++) {
+    get_inverter_data(hub, ONCE_QUERY_TYPES[i]);
+    if (!hub->wait_or_stop(hub->query_delay_ms())) {
+      hub->spp_disconnect();
+      return false;
+    }
+  }
+
+  // BT signal strength
+  get_bt_signal_strength(hub);
+
+  // Query fast types (power, voltage, energy, frequency)
+  int fast_failures = 0;
+  for (int i = 0; i < NUM_FAST_TYPES; i++) {
+    rc = get_inverter_data(hub, FAST_QUERY_TYPES[i]);
+    if (rc != E_OK) {
+      fast_failures++;
+      ESP_LOGD(TAG, "[%s] Fast query %d failed: %d", mac_string_.c_str(),
+               FAST_QUERY_TYPES[i], rc);
+    }
+    if (!hub->wait_or_stop(hub->query_delay_ms())) {
+      hub->spp_disconnect();
+      return false;
+    }
+  }
+
+  // Query slow types (status, relay, temp)
+  int slow_failures = 0;
+  for (int i = 0; i < NUM_SLOW_TYPES; i++) {
+    rc = get_inverter_data(hub, SLOW_QUERY_TYPES[i]);
+    if (rc != E_OK) {
+      slow_failures++;
+      ESP_LOGD(TAG, "[%s] Slow query %d failed: %d", mac_string_.c_str(),
+               SLOW_QUERY_TYPES[i], rc);
+    }
+    if (!hub->wait_or_stop(hub->query_delay_ms())) {
+      hub->spp_disconnect();
+      return false;
+    }
+  }
+
+  // Set the inverter clock once per day (only once SNTP time is valid)
+  time_t now = time(nullptr);
+  if (now > MIN_VALID_TIME) {
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    uint8_t today = tm_now.tm_mday;
+    if (today != last_time_sync_day_) {
+      if (sync_inverter_time(hub)) last_time_sync_day_ = today;
+      if (!hub->wait_or_stop(hub->query_delay_ms())) {
+        hub->spp_disconnect();
+        return false;
+      }
+    }
+  }
+
+  // Newest event-log entry: every 4th cycle, or every cycle while a fault is active
+  if (++event_query_counter_ >= 4 || inv_data_.FaultActive) {
+    event_query_counter_ = 0;
+    query_latest_events(hub);
+    if (!hub->wait_or_stop(hub->query_delay_ms())) {
+      hub->spp_disconnect();
+      return false;
+    }
+  }
+
+  // Compute derived values
+  handle_missing_values();
+
+  // Disconnect
+  logoff(hub);
+  hub->spp_disconnect();
+
+  // If ALL queries failed, report failure so the hub's backoff logic kicks in
+  // rather than publishing stale data.
+  int total_queries = NUM_FAST_TYPES + NUM_SLOW_TYPES;
+  int total_failures = fast_failures + slow_failures;
+  if (total_failures >= total_queries) {
+    ESP_LOGW(TAG, "[%s] All %d queries failed — session stuck",
+             mac_string_.c_str(), total_queries);
+    return false;
+  }
+
+  // Signal main loop
+  queue_sample_();
+  return true;
+}
+
+// ============================================================
+//  Session setup: SPP connect, init, logon
+// ============================================================
+
+bool SmaInverterDevice::connect_and_logon_(SmaBluetoothHub *hub) {
   // Connect
   if (!hub->spp_connect(bt_address_)) {
     return false;
@@ -139,68 +237,6 @@ bool SmaInverterDevice::poll(SmaBluetoothHub *hub) {
     hub->spp_disconnect();
     return false;
   }
-
-  // Query once-types (TypeLabel, SoftwareVersion)
-  for (int i = 0; i < NUM_ONCE_TYPES; i++) {
-    get_inverter_data(hub, ONCE_QUERY_TYPES[i]);
-    if (!hub->wait_or_stop(hub->query_delay_ms())) {
-      hub->spp_disconnect();
-      return false;
-    }
-  }
-
-  // BT signal strength
-  get_bt_signal_strength(hub);
-
-  // Query fast types (power, voltage, energy, frequency)
-  int fast_failures = 0;
-  for (int i = 0; i < NUM_FAST_TYPES; i++) {
-    rc = get_inverter_data(hub, FAST_QUERY_TYPES[i]);
-    if (rc != E_OK) {
-      fast_failures++;
-      ESP_LOGD(TAG, "[%s] Fast query %d failed: %d", mac_string_.c_str(),
-               FAST_QUERY_TYPES[i], rc);
-    }
-    if (!hub->wait_or_stop(hub->query_delay_ms())) {
-      hub->spp_disconnect();
-      return false;
-    }
-  }
-
-  // Query slow types (status, relay, temp)
-  int slow_failures = 0;
-  for (int i = 0; i < NUM_SLOW_TYPES; i++) {
-    rc = get_inverter_data(hub, SLOW_QUERY_TYPES[i]);
-    if (rc != E_OK) {
-      slow_failures++;
-      ESP_LOGD(TAG, "[%s] Slow query %d failed: %d", mac_string_.c_str(),
-               SLOW_QUERY_TYPES[i], rc);
-    }
-    if (!hub->wait_or_stop(hub->query_delay_ms())) {
-      hub->spp_disconnect();
-      return false;
-    }
-  }
-
-  // Compute derived values
-  handle_missing_values();
-
-  // Disconnect
-  logoff(hub);
-  hub->spp_disconnect();
-
-  // If ALL queries failed, report failure so the hub's backoff logic kicks in
-  // rather than publishing stale data.
-  int total_queries = NUM_FAST_TYPES + NUM_SLOW_TYPES;
-  int total_failures = fast_failures + slow_failures;
-  if (total_failures >= total_queries) {
-    ESP_LOGW(TAG, "[%s] All %d queries failed — session stuck",
-             mac_string_.c_str(), total_queries);
-    return false;
-  }
-
-  // Signal main loop
-  queue_sample_();
   return true;
 }
 
@@ -336,6 +372,162 @@ E_RC SmaInverterDevice::logon(SmaBluetoothHub *hub, const char *password, uint8_
 
   ESP_LOGD(TAG, "[%s] Logon response mismatch", mac_string_.c_str());
   return E_INVRESP;
+}
+
+// ============================================================
+//  SMA protocol: inverter clock (read, and set when it drifted)
+// ============================================================
+
+bool SmaInverterDevice::sync_inverter_time(SmaBluetoothHub *hub) {
+  time_t hosttime = time(nullptr);
+  if (hosttime < MIN_VALID_TIME) return false;
+
+  do {
+    pkt_id_ = (pkt_id_ + 1) & 0x7FFF;
+    write_packet_header(pkt_buf_, 0x01, FFS_6);
+    write_packet(pkt_buf_, 0x10, 0xA0, 0, 0xFFFF, 0xFFFFFFFF);
+    write_32(pkt_buf_, 0xF000020A);
+    write_32(pkt_buf_, 0x00236D00);
+    write_32(pkt_buf_, 0x00236D00);
+    write_32(pkt_buf_, 0x00236D00);
+    write_32(pkt_buf_, 0);
+    write_32(pkt_buf_, 0);
+    write_32(pkt_buf_, 0);
+    write_32(pkt_buf_, 0);
+    write_32(pkt_buf_, 1);
+    write_32(pkt_buf_, 1);
+    write_packet_trailer(pkt_buf_);
+    write_packet_length(pkt_buf_);
+  } while (!is_crc_valid(pkt_buf_[pkt_buf_pos_ - 3], pkt_buf_[pkt_buf_pos_ - 2]));
+
+  hub->bt_send_packet(pkt_buf_, pkt_buf_pos_);
+
+  E_RC rc = get_packet(hub, inv_data_.btAddress, 1);
+  if (rc != E_OK || pkt_buf_pos_ < 68 || !validate_checksum()) {
+    ESP_LOGD(TAG, "[%s] Time query failed: rc=%d", mac_string_.c_str(), rc);
+    return false;
+  }
+
+  time_t inv_time = (time_t) get_u32(pkt_buf_ + 45);
+  uint32_t tz = get_u32(pkt_buf_ + 57) & 0xFFFFFFFE;
+  uint32_t dst = get_u32(pkt_buf_ + 57) & 0x00000001;
+  uint32_t timeset_count = get_u32(pkt_buf_ + 61);
+
+  time_t diff = inv_time - hosttime;
+  ESP_LOGD(TAG, "[%s] Inverter time: %ld, host: %ld (diff: %ld s, tz=%d, dst=%u)", mac_string_.c_str(),
+           (long) inv_time, (long) hosttime, (long) diff, (int) (int32_t) tz, (unsigned) dst);
+
+  // An inverter whose RTC lost power reports 0x88888888 (SMA NaN) as time zone; writing that
+  // back makes it ignore the whole set-time request, so fall back to the ESP's local offset.
+  int32_t tz_s = (int32_t) tz;
+  if (tz == 0x88888888 || tz_s < -12 * 3600 || tz_s > 14 * 3600) {
+    struct tm tm_utc, tm_loc;
+    gmtime_r(&hosttime, &tm_utc);
+    localtime_r(&hosttime, &tm_loc);
+    tm_utc.tm_isdst = tm_loc.tm_isdst;
+    time_t offset = mktime(&tm_loc) - mktime(&tm_utc);
+    // standard-time offset with dst=0, which is what working units of the same series report
+    tz = (uint32_t) (int32_t) (offset - (tm_loc.tm_isdst > 0 ? 3600 : 0)) & 0xFFFFFFFE;
+    dst = 0;
+    ESP_LOGW(TAG, "[%s] Inverter time zone invalid, using tz=%d dst=%u", mac_string_.c_str(),
+             (int) (int32_t) tz, (unsigned) dst);
+  }
+
+  // A difference of more than a year is normally a bad read and is skipped, unless the inverter
+  // clock was obviously reset (before 2020): then it is always wrong and must be corrected.
+  bool rtc_reset = inv_time < 1577836800;  // 2020-01-01
+  time_t abs_diff = diff < 0 ? -diff : diff;
+  if (abs_diff > 60 && (abs_diff < 86400 * 365 || rtc_reset)) {
+    ESP_LOGI(TAG, "[%s] Setting inverter clock (off by %ld s)", mac_string_.c_str(), (long) diff);
+    do {
+      pkt_id_ = (pkt_id_ + 1) & 0x7FFF;
+      write_packet_header(pkt_buf_, 0x01, FFS_6);
+      write_packet(pkt_buf_, 0x10, 0xA0, 0, 0xFFFF, 0xFFFFFFFF);
+      write_32(pkt_buf_, 0xF000020A);
+      write_32(pkt_buf_, 0x00236D00);
+      write_32(pkt_buf_, 0x00236D00);
+      write_32(pkt_buf_, 0x00236D00);
+      hosttime = time(nullptr);
+      write_32(pkt_buf_, (uint32_t) hosttime);
+      write_32(pkt_buf_, (uint32_t) hosttime);
+      write_32(pkt_buf_, (uint32_t) hosttime);
+      write_32(pkt_buf_, tz | dst);
+      write_32(pkt_buf_, timeset_count + 1);
+      write_32(pkt_buf_, 1);
+      write_packet_trailer(pkt_buf_);
+      write_packet_length(pkt_buf_);
+    } while (!is_crc_valid(pkt_buf_[pkt_buf_pos_ - 3], pkt_buf_[pkt_buf_pos_ - 2]));
+
+    hub->bt_send_packet(pkt_buf_, pkt_buf_pos_);
+  }
+  return true;
+}
+
+// ============================================================
+//  SMA protocol: newest entry of the user event log (last 7 days)
+// ============================================================
+
+bool SmaInverterDevice::query_latest_events(SmaBluetoothHub *hub) {
+  time_t now = time(nullptr);
+  if (now < MIN_VALID_TIME) return false;
+
+  time_t start_time = now - 7 * 86400;
+  time_t end_time = now + 86400;
+
+  do {
+    pkt_id_ = (pkt_id_ + 1) & 0x7FFF;
+    write_packet_header(pkt_buf_, 0x01, inv_data_.btAddress);
+    write_packet(pkt_buf_, 0x09, 0xE0, 0, inv_data_.SUSyID, inv_data_.Serial);
+    write_32(pkt_buf_, 0x70100200);  // UG_USER ArchiveEventData
+    write_32(pkt_buf_, (uint32_t) start_time);
+    write_32(pkt_buf_, (uint32_t) end_time);
+    write_packet_trailer(pkt_buf_);
+    write_packet_length(pkt_buf_);
+  } while (!is_crc_valid(pkt_buf_[pkt_buf_pos_ - 3], pkt_buf_[pkt_buf_pos_ - 2]));
+
+  hub->bt_send_packet(pkt_buf_, pkt_buf_pos_);
+
+  uint16_t pkt_count = 0;
+  int32_t newest_ts = 0;
+  uint16_t newest_code = 0;
+  uint16_t newest_flags = 0;
+  bool found_event = false;
+  int stale = 0;
+
+  do {
+    E_RC rc = get_packet(hub, inv_data_.btAddress, 1);
+    if (rc != E_OK || pkt_buf_pos_ < 44 || !validate_checksum()) {
+      ESP_LOGD(TAG, "[%s] Event query failed: rc=%d", mac_string_.c_str(), rc);
+      return false;
+    }
+    // A late answer to an earlier request can arrive first: skip it
+    if ((get_u16(pkt_buf_ + 27) & 0x7FFF) != pkt_id_) {
+      if (++stale > 5) return false;
+      pkt_count = 1;
+      continue;
+    }
+    pkt_count = get_u16(pkt_buf_ + 25);
+
+    for (size_t x = 41; x + sizeof(SmaEventData) <= pkt_buf_pos_ - 3; x += sizeof(SmaEventData)) {
+      SmaEventData ev;
+      memcpy(&ev, pkt_buf_ + x, sizeof(ev));
+      if (ev.date_time != 0 && ev.date_time >= newest_ts) {
+        newest_ts = ev.date_time;
+        newest_code = ev.event_code;
+        newest_flags = ev.event_flags;
+        found_event = true;
+      }
+    }
+  } while (pkt_count > 0);
+
+  if (found_event) {
+    inv_data_.LastEventCode = newest_code;
+    inv_data_.LastEventStr = lookup_event_code(newest_code, event_category(newest_flags));
+    inv_data_.FaultActive = event_is_active_fault(newest_flags);
+    ESP_LOGD(TAG, "[%s] Latest event: %u (%s), flags=0x%04X, fault_active=%d", mac_string_.c_str(),
+             newest_code, inv_data_.LastEventStr.c_str(), newest_flags, inv_data_.FaultActive);
+  }
+  return true;
 }
 
 // ============================================================
@@ -996,6 +1188,7 @@ void SmaInverterDevice::publish_sample_(const InverterData &inv_data_, const Dis
   publish_sensor(device_class_,
                  lookup_status_code(inv_data_.DeviceClass));
   publish_sensor(inverter_time_sensor_, inv_data_.InverterTimestamp);
+  publish_sensor(last_event_sensor_, inv_data_.LastEventStr);
   publish_sensor(mac_address_sensor_, mac_string_);
 #endif
 #ifdef USE_BINARY_SENSOR
@@ -1004,7 +1197,9 @@ void SmaInverterDevice::publish_sample_(const InverterData &inv_data_, const Dis
   if (inv_data_.GridRelay != 0) {
     publish_sensor(grid_relay_, inv_data_.GridRelay == 51);
   }
+  publish_sensor(inverter_fault_sensor_, inv_data_.FaultActive);
 #endif
+  publish_sensor(last_event_code_sensor_, (float) inv_data_.LastEventCode);
 }
 
 void SmaInverterDevice::publish_unavailable() {
@@ -1103,6 +1298,8 @@ void SmaInverterDevice::create_auto_sensors(const std::string &prefix) {
               duration_fields, sensor::STATE_CLASS_TOTAL, 0);
   make_sensor(&total_generation_time_, "Feed-in Time",
               duration_fields, sensor::STATE_CLASS_TOTAL, 0);
+  make_sensor(&last_event_code_sensor_, "Last Event Code",
+              diag_fields, sensor::STATE_CLASS_NONE, 0);
 
   // Text sensors (diagnostic category)
 #ifdef USE_TEXT_SENSOR
@@ -1126,6 +1323,7 @@ void SmaInverterDevice::create_auto_sensors(const std::string &prefix) {
     make_ts(&device_type_, "Device Type", diag_fields);
     make_ts(&device_class_, "Device Class", diag_fields);
     make_ts(&mac_address_sensor_, "MAC Address", diag_fields);
+    make_ts(&last_event_sensor_, "Last Event", diag_fields);
   }
 #endif
 
@@ -1142,11 +1340,244 @@ void SmaInverterDevice::create_auto_sensors(const std::string &prefix) {
     grid_relay_ = s;
     ESP_LOGD(TAG, "  BinarySensor 'Grid Connection' key=0x%08X", s->get_object_id_hash());
   }
+  if (inverter_fault_sensor_ == nullptr) {
+    uint32_t fault_fields = sma_entity_fields(SMA_DC_IDX_PROBLEM, 0, SMA_ICON_IDX_ALERT, 2);
+#ifdef USE_DEVICES
+    auto *s = new DynamicBinarySensor("Fault Active", fault_fields, ha_device_);
+#else
+    auto *s = new DynamicBinarySensor("Fault Active", fault_fields);
+#endif
+    App.register_binary_sensor(s);
+    inverter_fault_sensor_ = s;
+    ESP_LOGD(TAG, "  BinarySensor 'Fault Active' key=0x%08X", s->get_object_id_hash());
+  }
 #endif
 
   ESP_LOGI(TAG, "Auto-sensors DONE for '%s'. App sensors=%d",
            prefix.c_str(), (int)App.get_sensors().size());
 }
+
+
+#ifdef USE_SMA_HISTORY_SERVER
+// ============================================================
+//  Archive export (history_server)
+// ============================================================
+
+bool SmaInverterDevice::open_export_session_(SmaBluetoothHub *hub, int sock) {
+  if (connect_and_logon_(hub)) return true;
+  char msg[96];
+  int len = snprintf(msg, sizeof(msg), "# [%s] connect/logon failed\r\n", mac_string_.c_str());
+  SmaBluetoothHub::send_all(sock, msg, len);
+  return false;
+}
+
+void SmaInverterDevice::close_export_session_(SmaBluetoothHub *hub) {
+  logoff(hub);
+  hub->spp_disconnect();
+}
+
+bool SmaInverterDevice::query_archive_(SmaBluetoothHub *hub, uint32_t command, time_t from, time_t to,
+                                       size_t record_size, const std::function<bool(const uint8_t *)> &on_record) {
+  // The first archive query after logon is sometimes answered with an error
+  // or not at all: retry it once.
+  for (int attempt = 0; attempt < 2; attempt++) {
+    if (hub->should_stop()) return false;
+    hub->bt_flush_rx();
+    do {
+      pkt_id_ = (pkt_id_ + 1) & 0x7FFF;
+      write_packet_header(pkt_buf_, 0x01, inv_data_.btAddress);
+      write_packet(pkt_buf_, 0x09, 0xE0, 0, inv_data_.SUSyID, inv_data_.Serial);
+      write_32(pkt_buf_, command);
+      write_32(pkt_buf_, (uint32_t) from);
+      write_32(pkt_buf_, (uint32_t) to);
+      write_packet_trailer(pkt_buf_);
+      write_packet_length(pkt_buf_);
+    } while (!is_crc_valid(pkt_buf_[pkt_buf_pos_ - 3], pkt_buf_[pkt_buf_pos_ - 2]));
+    hub->bt_send_packet(pkt_buf_, pkt_buf_pos_);
+
+    bool answered = false;
+    bool error_status = false;
+    uint16_t pkt_count = 0;
+    int stale = 0;
+    int packets = 0;
+    do {
+      if (++packets > 512) break;
+      E_RC rc = get_packet(hub, inv_data_.btAddress, 1);
+      if (rc != E_OK || pkt_buf_pos_ < 41 || !validate_checksum()) break;
+      // A late answer to an earlier request can arrive first: skip it
+      if ((get_u16(pkt_buf_ + 27) & 0x7FFF) != pkt_id_) {
+        if (++stale > 5) break;
+        pkt_count = 1;
+        continue;
+      }
+      answered = true;
+      if (get_u16(pkt_buf_ + 23) != 0) {
+        error_status = true;
+        break;
+      }
+      if (pkt_buf_pos_ <= 44) break;  // empty archive range
+      pkt_count = get_u16(pkt_buf_ + 25);
+      for (size_t x = 41; x + record_size <= (size_t) pkt_buf_pos_ - 3; x += record_size) {
+        if (!on_record(pkt_buf_ + x)) return false;
+      }
+    } while (pkt_count > 0);
+
+    if (answered && (!error_status || attempt == 1)) return true;
+    ESP_LOGD(TAG, "[%s] Archive query 0x%08X %s, retrying", mac_string_.c_str(), (unsigned) command,
+             answered ? "answered with an error" : "not answered");
+  }
+  return false;
+}
+
+// 5-minute archive (ArchiveDayData 0x70000200): one query per day.
+bool SmaInverterDevice::stream_spot_history(SmaBluetoothHub *hub, int sock, time_t from, time_t to) {
+  ESP_LOGI(TAG, "[%s] Exporting 5-minute archive %ld..%ld", mac_string_.c_str(), (long) from, (long) to);
+  if (!open_export_session_(hub, sock)) return true;  // reported as a # line, try the next inverter
+
+  uint64_t prev_wh = 0;
+  time_t prev_time = 0;
+  uint32_t rows = 0;
+  bool client_ok = true;
+  auto on_record = [&](const uint8_t *p) {
+    ArchiveRecord rec;
+    if (!parse_archive_record(p, rec)) return true;
+    if (rec.time <= prev_time) return true;  // day windows overlap by 10 min
+    float power_w = archive_average_power_w(prev_wh, prev_time, rec.wh, rec.time);
+    prev_wh = rec.wh;
+    prev_time = rec.time;
+
+    struct tm r_tm;
+    localtime_r(&rec.time, &r_tm);
+    char time_str[24];
+    strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", &r_tm);
+    char line[128];
+    int len = snprintf(line, sizeof(line), "%ld,%s,%s,%.3f,%.0f\r\n", (long) rec.time, time_str,
+                       mac_string_.c_str(), (double) rec.wh / 1000.0, power_w);
+    client_ok = SmaBluetoothHub::send_all(sock, line, len);
+    rows++;
+    return client_ok;
+  };
+
+  for (time_t day = from; day <= to && client_ok; day += 86400) {
+    // Window starts 10 min early so the first record of the day gets a power value
+    query_archive_(hub, 0x70000200, day - 600, day + 86100, ARCHIVE_RECORD_SIZE, on_record);
+    if (!hub->wait_or_stop(hub->query_delay_ms())) break;
+  }
+
+  close_export_session_(hub);
+  ESP_LOGI(TAG, "[%s] 5-minute export: %u rows%s", mac_string_.c_str(), (unsigned) rows,
+           client_ok ? "" : " (client closed the connection)");
+  return client_ok;
+}
+
+// Daily lifetime totals (ArchiveMonthData 0x70200200): one query per month.
+bool SmaInverterDevice::stream_daily_history(SmaBluetoothHub *hub, int sock, int start_year, int end_year) {
+  ESP_LOGI(TAG, "[%s] Exporting daily totals %d..%d", mac_string_.c_str(), start_year, end_year);
+  if (!open_export_session_(hub, sock)) return true;  // reported as a # line, try the next inverter
+
+  time_t now = time(nullptr);
+  struct tm tm_now {};
+  localtime_r(&now, &tm_now);
+
+  uint64_t prev_wh = 0;
+  long prev_day = -1;
+  uint32_t rows = 0;
+  bool client_ok = true;
+
+  for (int y = start_year; y <= end_year && client_ok; y++) {
+    int last_month = (y == tm_now.tm_year + 1900) ? tm_now.tm_mon : 11;
+    for (int m = 0; m <= last_month && client_ok; m++) {
+      struct tm start_tm {};
+      start_tm.tm_year = y - 1900;
+      start_tm.tm_mon = m;
+      start_tm.tm_mday = 1;
+      start_tm.tm_hour = 12;
+      start_tm.tm_isdst = -1;
+      time_t month_start = mktime(&start_tm);
+
+      // The query window overlaps the neighbouring months; keep only this
+      // month's records, once per calendar day.
+      auto on_record = [&](const uint8_t *p) {
+        ArchiveRecord rec;
+        if (!parse_archive_record(p, rec)) return true;
+        struct tm r_tm;
+        localtime_r(&rec.time, &r_tm);
+        if (r_tm.tm_mon != m || r_tm.tm_year + 1900 != y) return true;
+        long day = (long) (rec.time / 86400);
+        if (day <= prev_day) return true;
+        prev_day = day;
+
+        double day_kwh = (prev_wh > 0 && rec.wh >= prev_wh) ? (double) (rec.wh - prev_wh) / 1000.0 : 0.0;
+        prev_wh = rec.wh;
+
+        char date_str[16];
+        strftime(date_str, sizeof(date_str), "%Y-%m-%d", &r_tm);
+        char line[128];
+        int len = snprintf(line, sizeof(line), "%ld,%s,%s,%.3f,%.3f\r\n", (long) rec.time, date_str,
+                           mac_string_.c_str(), (double) rec.wh / 1000.0, day_kwh);
+        client_ok = SmaBluetoothHub::send_all(sock, line, len);
+        rows++;
+        return client_ok;
+      };
+
+      query_archive_(hub, 0x70200200, month_start - 2 * 86400, month_start + 33 * 86400, ARCHIVE_RECORD_SIZE,
+                     on_record);
+      if (!hub->wait_or_stop(hub->query_delay_ms())) break;
+    }
+    if (hub->should_stop()) break;
+  }
+
+  close_export_session_(hub);
+  ESP_LOGI(TAG, "[%s] Daily export: %u rows%s", mac_string_.c_str(), (unsigned) rows,
+           client_ok ? "" : " (client closed the connection)");
+  return client_ok;
+}
+
+// User event log (ArchiveEventData 0x70100200): 30-day chunks keep each
+// answer to a few packets.
+bool SmaInverterDevice::stream_event_log(SmaBluetoothHub *hub, int sock, time_t from, time_t to) {
+  ESP_LOGI(TAG, "[%s] Exporting event log %ld..%ld", mac_string_.c_str(), (long) from, (long) to);
+  if (!open_export_session_(hub, sock)) return true;  // reported as a # line, try the next inverter
+
+  uint32_t rows = 0;
+  bool client_ok = true;
+  auto on_record = [&](const uint8_t *p) {
+    SmaEventData ev;
+    memcpy(&ev, p, sizeof(ev));
+    if (ev.date_time == 0) return true;
+
+    time_t ev_time = (time_t) ev.date_time;
+    struct tm e_tm;
+    localtime_r(&ev_time, &e_tm);
+    char time_str[24];
+    strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", &e_tm);
+    uint8_t category = event_category(ev.event_flags);
+    std::string desc = lookup_event_code(ev.event_code, category);
+
+    char line[256];
+    int len = snprintf(line, sizeof(line), "%ld,%s,%s,%u,%u,0x%04X,%u,%u,%lu,%lu,\"%s\"\r\n", (long) ev_time,
+                       time_str, mac_string_.c_str(), (unsigned) ev.entry_id, (unsigned) ev.event_code,
+                       (unsigned) ev.event_flags, (unsigned) category, (unsigned) event_type(ev.event_flags),
+                       (unsigned long) ev.group, (unsigned long) ev.tag, desc.c_str());
+    if (len >= (int) sizeof(line)) len = sizeof(line) - 1;
+    client_ok = SmaBluetoothHub::send_all(sock, line, len);
+    rows++;
+    return client_ok;
+  };
+
+  const time_t chunk = (time_t) 30 * 86400;
+  for (time_t cur = from; cur <= to && client_ok; cur += chunk) {
+    time_t chunk_end = std::min(cur + chunk - 1, to);
+    query_archive_(hub, 0x70100200, cur, chunk_end, sizeof(SmaEventData), on_record);
+    if (!hub->wait_or_stop(hub->query_delay_ms())) break;
+  }
+
+  close_export_session_(hub);
+  ESP_LOGI(TAG, "[%s] Event export: %u rows%s", mac_string_.c_str(), (unsigned) rows,
+           client_ok ? "" : " (client closed the connection)");
+  return client_ok;
+}
+#endif  // USE_SMA_HISTORY_SERVER
 
 }  // namespace sma_bluetooth
 }  // namespace esphome

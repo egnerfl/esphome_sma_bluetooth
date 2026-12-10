@@ -4,7 +4,9 @@
  */
 
 #include <unity.h>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <vector>
 
 // Provide stubs for types used in the header but not needed for protocol tests
@@ -588,6 +590,151 @@ void test_spp_cancel_before_pending_close_allows_later_retry() {
 //  Main
 // ============================================================
 
+void test_event_record_layout_matches_wire_format() {
+    // 48-byte ArchiveEventData record: time, entry, SUSyID, serial, code, flags, ...
+    uint8_t raw[48] = {};
+    raw[0] = 0x78; raw[1] = 0x56; raw[2] = 0x34; raw[3] = 0x12;   // date_time
+    raw[4] = 30;                                                   // entry_id
+    raw[12] = 0x7D; raw[13] = 0x27;                                // event_code 10109
+    raw[14] = 0x02; raw[15] = 0x80;                                // flags: category 2, type 2
+    SmaEventData ev;
+    memcpy(&ev, raw, sizeof(ev));
+    TEST_ASSERT_EQUAL_INT32(0x12345678, ev.date_time);
+    TEST_ASSERT_EQUAL_UINT16(30, ev.entry_id);
+    TEST_ASSERT_EQUAL_UINT16(10109, ev.event_code);
+    TEST_ASSERT_EQUAL_HEX16(0x8002, ev.event_flags);
+}
+
+void test_event_flags_classify_active_faults() {
+    TEST_ASSERT_TRUE(event_is_active_fault(0x8000));    // error, incoming
+    TEST_ASSERT_FALSE(event_is_active_fault(0x8001));   // error, outgoing
+    TEST_ASSERT_FALSE(event_is_active_fault(0x4000));   // warning, incoming
+    TEST_ASSERT_FALSE(event_is_active_fault(0x0002));   // info
+    TEST_ASSERT_EQUAL_UINT8(1, event_category(0x4000));
+    TEST_ASSERT_EQUAL_UINT8(2, event_type(0x0002));
+}
+
+void test_event_code_lookup_falls_back_to_category() {
+    TEST_ASSERT_EQUAL_STRING("Time adjusted / new time", lookup_event_code(10109).c_str());
+    TEST_ASSERT_EQUAL_STRING("Error 4711", lookup_event_code(4711, 2).c_str());
+    TEST_ASSERT_EQUAL_STRING("Warning 4711", lookup_event_code(4711, 1).c_str());
+    TEST_ASSERT_EQUAL_STRING("Info 4711", lookup_event_code(4711).c_str());
+}
+
+// ============================================================
+//  Archive export (history_server)
+// ============================================================
+
+
+void test_archive_record_parse() {
+    uint8_t rec[ARCHIVE_RECORD_SIZE];
+    put_u32(rec, 1765000000);
+    put_u64(rec + 4, 12345678ULL);
+    ArchiveRecord r;
+    TEST_ASSERT_TRUE(parse_archive_record(rec, r));
+    TEST_ASSERT_EQUAL_INT64(1765000000, (int64_t) r.time);
+    TEST_ASSERT_EQUAL_UINT64(12345678ULL, r.wh);
+
+    put_u64(rec + 4, NaN_U64);  // empty slot
+    TEST_ASSERT_FALSE(parse_archive_record(rec, r));
+    put_u64(rec + 4, 1);
+    put_u32(rec, 0);
+    TEST_ASSERT_FALSE(parse_archive_record(rec, r));
+}
+
+void test_archive_average_power() {
+    // 100 Wh in 5 minutes = 1200 W
+    TEST_ASSERT_EQUAL_FLOAT(1200.0f, archive_average_power_w(1000, 1000, 1100, 1300));
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, archive_average_power_w(0, 0, 1100, 1300));        // no previous record
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, archive_average_power_w(1100, 1000, 1000, 1300));  // counter went back
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, archive_average_power_w(1000, 1000, 1100, 1000 + 3600));  // archive hole
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, archive_average_power_w(1000, 1000, 1100, 1030));  // too close
+}
+
+void test_history_query_param_matches_whole_keys() {
+    const char *q = "photo=1&to=5&mac=00:80:25:AA:BB:01&empty=";
+    char v[24];
+    TEST_ASSERT_TRUE(history_query_param(q, strlen(q), "to", v, sizeof(v)));
+    TEST_ASSERT_EQUAL_STRING("5", v);
+    TEST_ASSERT_TRUE(history_query_param(q, strlen(q), "mac", v, sizeof(v)));
+    TEST_ASSERT_EQUAL_STRING("00:80:25:AA:BB:01", v);
+    TEST_ASSERT_FALSE(history_query_param(q, strlen(q), "pho", v, sizeof(v)));
+    TEST_ASSERT_FALSE(history_query_param(q, strlen(q), "days", v, sizeof(v)));
+    char small[4];
+    TEST_ASSERT_FALSE(history_query_param(q, strlen(q), "mac", small, sizeof(small)));  // does not fit
+    // Only the given length counts (the request line ends before the headers)
+    TEST_ASSERT_FALSE(history_query_param(q, 7, "to", v, sizeof(v)));
+}
+
+static const time_t NOW = 1765000000;  // 2025-12-06 05:46:40 UTC
+
+void test_history_request_spot() {
+    setenv("TZ", "UTC0", 1);
+    tzset();
+    HistoryRequest r;
+    TEST_ASSERT_TRUE(parse_history_request("GET /history HTTP/1.1\r\nX-Note: days=5\r\n\r\n", NOW, 2025, r));
+    TEST_ASSERT_TRUE(r.kind == HistoryKind::SPOT_5MIN);
+    TEST_ASSERT_EQUAL_INT64(1764892800, (int64_t) r.from);  // midnight one day back
+    TEST_ASSERT_EQUAL_INT64(NOW, (int64_t) r.to);
+    TEST_ASSERT_EQUAL_STRING("", r.mac);
+
+    TEST_ASSERT_TRUE(parse_history_request("GET /history?days=3&mac=00:80:25:AA:BB:01 HTTP/1.1", NOW, 2025, r));
+    TEST_ASSERT_EQUAL_INT64(1764720000, (int64_t) r.from);
+    TEST_ASSERT_EQUAL_STRING("00:80:25:AA:BB:01", r.mac);
+
+    TEST_ASSERT_TRUE(parse_history_request("GET /history?days=all HTTP/1.1", NOW, 2025, r));
+    TEST_ASSERT_EQUAL_INT64(1764892800 - (int64_t) (HISTORY_ALL_DAYS - 1) * 86400, (int64_t) r.from);
+    TEST_ASSERT_TRUE(parse_history_request("GET /history?days=999 HTTP/1.1", NOW, 2025, r));
+    TEST_ASSERT_EQUAL_INT64(1764892800 - (int64_t) (HISTORY_MAX_DAYS - 1) * 86400, (int64_t) r.from);
+
+    // Explicit window in the inverter clock is taken as is
+    TEST_ASSERT_TRUE(parse_history_request("GET /history?from=978300000&days=2 HTTP/1.1", NOW, 2025, r));
+    TEST_ASSERT_EQUAL_INT64(978300000, (int64_t) r.from);
+    TEST_ASSERT_EQUAL_INT64(978300000 + 2 * 86400, (int64_t) r.to);
+    TEST_ASSERT_TRUE(parse_history_request("GET /history?from=1000&to=2000 HTTP/1.1", NOW, 2025, r));
+    TEST_ASSERT_EQUAL_INT64(2000, (int64_t) r.to);
+}
+
+void test_history_request_daily() {
+    HistoryRequest r;
+    TEST_ASSERT_TRUE(parse_history_request("GET /history?type=daily HTTP/1.1", NOW, 2025, r));
+    TEST_ASSERT_TRUE(r.kind == HistoryKind::DAILY_TOTALS);
+    TEST_ASSERT_EQUAL_INT(2021, r.start_year);
+    TEST_ASSERT_EQUAL_INT(2025, r.end_year);
+    TEST_ASSERT_TRUE(parse_history_request("GET /history?type=daily&years=2 HTTP/1.1", NOW, 2025, r));
+    TEST_ASSERT_EQUAL_INT(2023, r.start_year);
+    TEST_ASSERT_TRUE(parse_history_request("GET /history?type=daily&years=all HTTP/1.1", NOW, 2025, r));
+    TEST_ASSERT_EQUAL_INT(HISTORY_MIN_YEAR, r.start_year);
+    TEST_ASSERT_TRUE(parse_history_request("GET /history?type=daily&start_year=1990 HTTP/1.1", NOW, 2025, r));
+    TEST_ASSERT_EQUAL_INT(HISTORY_MIN_YEAR, r.start_year);
+    TEST_ASSERT_TRUE(parse_history_request("GET /history?type=daily&start_year=2100 HTTP/1.1", NOW, 2025, r));
+    TEST_ASSERT_EQUAL_INT(2025, r.start_year);
+}
+
+void test_history_request_events() {
+    HistoryRequest r;
+    TEST_ASSERT_TRUE(parse_history_request("GET /history?type=events HTTP/1.1", NOW, 2025, r));
+    TEST_ASSERT_TRUE(r.kind == HistoryKind::EVENTS);
+    TEST_ASSERT_EQUAL_INT64(NOW + 86400, (int64_t) r.to);
+    TEST_ASSERT_EQUAL_INT64(NOW + 86400 - HISTORY_EVENT_DEFAULT_SPAN, (int64_t) r.from);
+    TEST_ASSERT_TRUE(parse_history_request("GET /history?type=events&from=100&to=200 HTTP/1.1", NOW, 2025, r));
+    TEST_ASSERT_EQUAL_INT64(100, (int64_t) r.from);
+    TEST_ASSERT_FALSE(parse_history_request("GET /history?type=events&from=200&to=100 HTTP/1.1", NOW, 2025, r));
+}
+
+void test_history_request_rejects_other_requests() {
+    HistoryRequest r;
+    TEST_ASSERT_FALSE(parse_history_request("GET / HTTP/1.1", NOW, 2025, r));
+    TEST_ASSERT_FALSE(parse_history_request("GET /historyx HTTP/1.1", NOW, 2025, r));
+    TEST_ASSERT_FALSE(parse_history_request("POST /history HTTP/1.1", NOW, 2025, r));
+    TEST_ASSERT_FALSE(parse_history_request("GET /history?type=hourly HTTP/1.1", NOW, 2025, r));
+    TEST_ASSERT_FALSE(parse_history_request("GET /history?days=0 HTTP/1.1", NOW, 2025, r));
+    TEST_ASSERT_FALSE(parse_history_request("GET /history?days=3x HTTP/1.1", NOW, 2025, r));
+    TEST_ASSERT_FALSE(parse_history_request("GET /history?from=-5 HTTP/1.1", NOW, 2025, r));
+    TEST_ASSERT_FALSE(parse_history_request("GET /history?mac=00:80 HTTP/1.1", NOW, 2025, r));
+    TEST_ASSERT_TRUE(r.kind == HistoryKind::NONE);
+}
+
 int main(int argc, char **argv) {
     UNITY_BEGIN();
 
@@ -654,6 +801,9 @@ int main(int argc, char **argv) {
     RUN_TEST(test_energy_daily_zero_is_valid_independently_of_total);
     RUN_TEST(test_mppt_channels_follow_record_ids_not_arrival_order);
     RUN_TEST(test_status_attribute_selects_active_value_and_obeys_terminator);
+    RUN_TEST(test_event_record_layout_matches_wire_format);
+    RUN_TEST(test_event_flags_classify_active_faults);
+    RUN_TEST(test_event_code_lookup_falls_back_to_category);
     RUN_TEST(test_spp_success_and_failed_open_allow_next_peer);
     RUN_TEST(test_spp_cancelled_discovery_waits_for_callback);
     RUN_TEST(test_spp_cancelled_open_rejects_late_success);
@@ -661,6 +811,15 @@ int main(int argc, char **argv) {
     RUN_TEST(test_spp_client_init_failure_releases_pending_open);
     RUN_TEST(test_spp_close_without_open_releases_matching_pending_handle);
     RUN_TEST(test_spp_cancel_before_pending_close_allows_later_retry);
+
+    // Archive export
+    RUN_TEST(test_archive_record_parse);
+    RUN_TEST(test_archive_average_power);
+    RUN_TEST(test_history_query_param_matches_whole_keys);
+    RUN_TEST(test_history_request_spot);
+    RUN_TEST(test_history_request_daily);
+    RUN_TEST(test_history_request_events);
+    RUN_TEST(test_history_request_rejects_other_requests);
 
     return UNITY_END();
 }
