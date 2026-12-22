@@ -119,12 +119,12 @@ async def to_code(config):
     CORE.add_job(reserve_devices, max_devices)
 
     # Reserve StaticVector capacity for runtime-created entities.
-    # Autodiscovery creates 23 sensors + 6 text + 1 binary per inverter.
-    for _ in range(23 * max_devices):
+    # Autodiscovery creates 24 sensors + 7 text + 2 binary per inverter.
+    for _ in range(24 * max_devices):
         CORE.register_platform_component("sensor", None)
-    for _ in range(6 * max_devices):
+    for _ in range(7 * max_devices):
         CORE.register_platform_component("text_sensor", None)
-    for _ in range(1 * max_devices):
+    for _ in range(2 * max_devices):
         CORE.register_platform_component("binary_sensor", None)
 
     # Register entity metadata strings for runtime-created sensors.
@@ -140,6 +140,7 @@ async def to_code(config):
     cg.add_define("SMA_DC_IDX_TEMPERATURE", register_device_class("temperature"))
     cg.add_define("SMA_DC_IDX_FREQUENCY", register_device_class("frequency"))
     cg.add_define("SMA_DC_IDX_DURATION", register_device_class("duration"))
+    cg.add_define("SMA_DC_IDX_PROBLEM", register_device_class("problem"))
 
     # Units of measurement
     cg.add_define("SMA_UOM_IDX_W", register_unit_of_measurement("W"))
@@ -159,6 +160,7 @@ async def to_code(config):
     cg.add_define("SMA_ICON_IDX_TIMER", register_icon("mdi:timer-outline"))
     cg.add_define("SMA_ICON_IDX_RELAY", register_icon("mdi:electric-switch"))
     cg.add_define("SMA_ICON_IDX_SOLAR", register_icon("mdi:solar-power"))
+    cg.add_define("SMA_ICON_IDX_ALERT", register_icon("mdi:alert-circle"))
 
     # Enable entity metadata features
     cg.add_define("USE_ENTITY_DEVICE_CLASS")
