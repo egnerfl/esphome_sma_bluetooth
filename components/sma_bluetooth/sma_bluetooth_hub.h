@@ -2,6 +2,7 @@
 
 /* MIT License — based on work by Lupo135, darrylb123, keerekeerweere */
 
+#include "esphome/core/defines.h"
 #include "esphome/core/component.h"
 #include "sma_protocol.h"
 #include "sma_connection.h"
