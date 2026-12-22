@@ -1,4 +1,4 @@
-# Whitelist mode — only connect to specific inverters
+# Every listed inverter is a sub-device with its full sensor set
 esphome:
   name: sma-gateway
   friendly_name: SMA Solar Gateway
@@ -9,7 +9,7 @@ esp32:
     type: esp-idf
 
 external_components:
-  - source: github://egnerfl/esphome_sma_bluetooth
+  - source: github://egnerfl/esphome_sma_bluetooth@v2.0.0
     components: [sma_bluetooth]
 
 logger:

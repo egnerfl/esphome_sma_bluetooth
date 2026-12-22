@@ -444,10 +444,10 @@ inline size_t inverter_record_size(const uint8_t *packet, size_t length) {
 
 inline void get_version(uint32_t version, char *out) {
   snprintf(out, 24, "%d.%d.%d.%c",
-           (version >> 24) & 0xFF,
-           (version >> 16) & 0xFF,
-           (version >> 8) & 0xFF,
-           'A' + (version & 0xFF));
+           (int) ((version >> 24) & 0xFF),
+           (int) ((version >> 16) & 0xFF),
+           (int) ((version >> 8) & 0xFF),
+           (int) ('A' + (version & 0xFF)));
 }
 
 inline uint8_t print_unix_time(char *buf, time_t t) {

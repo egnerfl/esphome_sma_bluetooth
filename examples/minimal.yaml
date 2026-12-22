@@ -1,4 +1,4 @@
-# Simplest possible config — autodiscovery with defaults
+# Simplest possible config: finds the inverters and logs how to configure them
 esphome:
   name: sma-gateway
   friendly_name: SMA Solar Gateway
@@ -9,7 +9,7 @@ esp32:
     type: esp-idf
 
 external_components:
-  - source: github://egnerfl/esphome_sma_bluetooth
+  - source: github://egnerfl/esphome_sma_bluetooth@v2.0.0
     components: [sma_bluetooth]
 
 logger:
@@ -31,6 +31,6 @@ time:
   - platform: sntp
     id: sntp_time
 
-# Plug and play — discovers all SMA inverters nearby,
-# tries default passwords, auto-creates all sensors
+# Step 1: flash this and read the log. Every SMA inverter in range is logged
+# together with the YAML to add it. Step 2: list them, see inverters.yaml.
 sma_bluetooth:

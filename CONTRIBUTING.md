@@ -28,16 +28,17 @@ platformio.ini                # PlatformIO build/test configuration
 
 ## Running Tests
 
-The regression fixtures exercise automatic discovery, explicit sensors, and
-additional user-defined subdevices against ESPHome 2026.11.2. To run the same
+The regression fixtures exercise generated inverter entities, explicit sensors, and
+additional user-defined subdevices against ESPHome 2026.12.1 (CI also runs 2025.8 up to the latest release). To run the same
 checks as CI with uv:
 
 ```bash
 uv run --no-project --with platformio pio test -e native
-uv run --no-project --with esphome==2026.11.2 python -m unittest discover -s test -p test_codegen.py
-uv run --no-project --with esphome==2026.11.2 esphome compile test/configs/automatic.yaml
-uv run --no-project --with esphome==2026.11.2 esphome compile test/configs/manual.yaml
-uv run --no-project --with esphome==2026.11.2 esphome compile test/configs/subdevices.yaml
+uv run --no-project --with esphome==2026.12.1 python -m unittest discover -s test -p test_codegen.py
+uv run --no-project --with esphome==2026.12.1 esphome compile test/configs/automatic.yaml
+uv run --no-project --with esphome==2026.12.1 esphome compile test/configs/manual.yaml
+uv run --no-project --with esphome==2026.12.1 esphome compile test/configs/subdevices.yaml
+uv run --no-project --with esphome==2026.12.1 esphome compile test/configs/named.yaml
 ```
 
 These commands generate and compile test firmware; they do not upload it.
