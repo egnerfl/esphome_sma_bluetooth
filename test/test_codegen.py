@@ -15,13 +15,11 @@ from esphome.helpers import fnv1a_32bit_hash
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "test"))
+
+from prepare_fixtures import prepare, relation_supported  # noqa: E402
 
 
-def relation_supported():
-    import inspect
-    import esphome.core.config as core_config
-
-    return "relation" in inspect.getsource(core_config)
 
 
 class CodegenTests(unittest.TestCase):
@@ -33,11 +31,7 @@ class CodegenTests(unittest.TestCase):
                         ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(ROOT / "test/configs", root / "test/configs",
                         ignore=shutil.ignore_patterns(".esphome"))
-        if relation_supported():
-            # Newer ESPHome requires a relation on user-defined devices, older ones reject it
-            config = root / "test/configs/subdevices.yaml"
-            relation = "child" if child else "via"
-            config.write_text(config.read_text().replace("name: Auxiliary\n", f"name: Auxiliary\n      relation: {relation}\n"))
+        prepare(root / "test/configs/subdevices.yaml", "child" if child else "via")
         result = subprocess.run(
             [sys.executable, "-m", "esphome", "compile", "--only-generate",
              str(root / "test/configs" / fixture)],
