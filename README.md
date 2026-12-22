@@ -1,48 +1,52 @@
 # ESPHome SMA Bluetooth Component
 
-ESPHome external component for reading data from SMA solar inverters via Bluetooth Classic. Supports **multiple inverters** on a single ESP32 with **autodiscovery** — each inverter appears as a **separate sub-device** in Home Assistant.
+ESPHome external component for reading data from SMA solar inverters via Bluetooth Classic. Supports **multiple inverters** on a single ESP32 — each inverter you list appears as a **separate sub-device** in Home Assistant with its full sensor set.
+
+> **Version 2.0 is a breaking change.** ESPHome 2026.12 no longer allows creating entities at run time, so inverters must now be listed under `inverters:`. See [Upgrading from 1.x](#upgrading-from-1x).
 
 ## Features
 
 - **Multi-inverter support** — connect to 1-10+ SMA inverters sequentially from one ESP32
-- **Autodiscovery** — automatically finds SMA inverters via Bluetooth Classic GAP scanning
-- **Sub-devices** — each inverter appears as its own device in Home Assistant (requires ESPHome 2025.7.0+)
-- **Persistent discovery** — discovered inverter MACs are cached in NVS flash and survive reboots (including overnight when inverters are off)
+- **Inverter discovery helper** — scans for nearby SMA inverters and logs the YAML to add for each one
+- **Sub-devices** — each inverter appears as its own device in Home Assistant
 - **Smart password handling** — configurable default password list, per-inverter overrides, auto-caching of working passwords
 - **Full sensor set** — AC/DC power, voltage, current, frequency, energy, temperature, status
 - **Inverter clock sync** — once a day the inverter clock is set from the ESP's SNTP time when it is off by more than 60 s (also repairs inverters whose RTC was reset by a dead backup battery)
 - **Event log / fault reporting** — newest entry of the inverter's event log and an active-fault flag
 - **Archive export (opt-in)** — download the inverter's stored 5-minute data, daily yields and event log as CSV over HTTP
-- **Auto-sensor creation** — discovered inverters automatically get all sensors named by MAC address
-- **Zero-config mode** — just add `sma_bluetooth:` and it works
+- **Generated entities** — every inverter in `inverters:` gets the full sensor set without listing sensors by hand
 
 ## Requirements
 
 - **ESP32 (original only)** — ESP32-S2/S3/C3/C6 do NOT support Bluetooth Classic
 - **ESP-IDF framework** (not Arduino)
-- **ESPHome 2025.7.0+** (for sub-device support)
+- **ESPHome 2026.12.0+** (entities are declared at build time; use release `v1.x` for older ESPHome versions)
 - **Home Assistant 2025.7.0+** (for sub-device display)
 
 ## Quick Start
 
-### Plug and Play (zero config)
+### 1. Find your inverters
+
+Flash a minimal config first. Without `inverters:` the component only scans and logs what it finds:
 
 ```yaml
 external_components:
-  - source: github://egnerfl/esphome_sma_bluetooth
+  - source: github://egnerfl/esphome_sma_bluetooth@v2.0.0
     components: [sma_bluetooth]
 
 sma_bluetooth:
 ```
 
-This will:
-1. Scan for all nearby SMA inverters
-2. Try default passwords ("0000", "1111")
-3. Auto-create all sensors per inverter (named "SMA {MAC} {metric}")
-4. Register each inverter as a separate sub-device in Home Assistant
-5. Cache discovered MACs to flash so sensors persist across reboots
+The log then shows, for every SMA inverter in range:
 
-### With Inverter Config
+```
+Found SMA inverter 'SN: 2100123456'. Add it to the configuration to get its sensors:
+  sma_bluetooth:
+    inverters:
+      - mac_address: "00:80:25:AA:BB:CC"
+```
+
+### 2. List them
 
 ```yaml
 sma_bluetooth:
@@ -59,7 +63,7 @@ sma_bluetooth:
       password: "1234"
 ```
 
-When `inverters` is set, only those MAC addresses are accepted. Per-inverter `password` overrides the default list.
+Every listed inverter becomes a sub-device named `name` (or `SMA <MAC without colons>` when no name is set) with 24 sensors, 7 text sensors and 2 binary sensors (see [Generated entities](#generated-entities)). A per-inverter `password` overrides the default list.
 
 ### Manual Mode (explicit sensors)
 
@@ -104,22 +108,48 @@ esp32:
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `discovery` | `true` | Enable BT Classic autodiscovery |
+| `inverters` | (empty) | Inverters to read: `mac_address` (required), `name`, `password`, `update_interval` (`60s`), `dynamic_interval` (`false`), `optional_sensors` |
+| `discovery` | `true` without `inverters:`, otherwise `false` | Scan for inverters that are not listed yet and log the YAML to add them |
 | `passwords` | `["0000", "1111"]` | Default passwords to try |
-| `inverters` | (empty) | List of known inverters (MAC, name, password) |
 | `query_delay` | `200ms` | Delay between data queries to one inverter |
 | `inter_inverter_delay` | `5s` | Delay between polling different inverters |
-| `max_devices` | `10` | Max number of inverters (reserves memory for sensors) |
+| `max_devices` | | Obsolete, ignored. The number of inverters is the length of `inverters:` |
 | `history_server` | (off) | Opt-in archive export over HTTP, see below |
 
-### `max_devices`
+### Generated entities
 
-Controls how much memory is pre-allocated for runtime-created sensors. Each inverter creates ~22 sensors, 6 text sensors, and 1 binary sensor. The default of 10 is sufficient for most installations. Increase if you have more inverters:
+Entity names are the same as in 1.x, so entity IDs stay the same when the sub-device name is unchanged.
+
+| Platform | Entities |
+|----------|----------|
+| `sensor` | `Voltage L1-L3`, `Current L1-L3`, `Power L1-L3`, `DC Voltage / DC Current / DC Power MPPT1-2`, `Power`, `Grid Frequency`, `Energy Today`, `Total Energy`, `Temperature`, `Signal Strength`, `Operating Time`, `Feed-in Time`, `Last Event Code` |
+| `text_sensor` | `Status`, `Serial Number`, `Firmware Version`, `Device Type`, `Device Class`, `MAC Address`, `Last Event` |
+| `binary_sensor` | `Grid Connection`, `Fault Active` |
+
+`optional_sensors` adds more per inverter, because many models do not report them: `efficiency`, `insulation_resistance`, `residual_current`, `wakeup_time` (sensors) and `grid_standard`, `inverter_time` (text sensors).
 
 ```yaml
 sma_bluetooth:
-  max_devices: 20
+  inverters:
+    - mac_address: "00:80:25:AA:BB:CC"
+      name: "East Roof"
+      update_interval: 30s
+      dynamic_interval: true   # poll at half speed while the inverter feeds less than 50 W
+      optional_sensors: [efficiency, grid_standard]
 ```
+
+## Upgrading from 1.x
+
+Version 2.0 needs ESPHome 2026.12 or newer. Run-time discovery of entities is gone, because ESPHome no longer lets a component create entities or devices while the device runs.
+
+1. Read the MAC of each inverter. Your existing sub-devices in Home Assistant are named `SMA <MAC without colons>`, for example `SMA 0080251AF252` is `00:80:25:1A:F2:52`.
+2. List every inverter under `inverters:`. Without a `name:` the sub-device keeps the 1.x name `SMA <MAC>`.
+3. Remove `max_devices`. It is ignored now.
+4. Change `source:` to `github://egnerfl/esphome_sma_bluetooth@v2.0.0` (pin a release instead of a commit or `main`).
+
+Home Assistant keeps the sub-devices (including renames you made in HA), because their device IDs are derived from the MAC exactly as before. Entity names are unchanged, but ESPHome 2026.12 itself changes how entity keys are computed, so check the entities and energy dashboard after the first update.
+
+To stay on ESPHome 2026.11 or older, pin `@v1.0.0`.
 
 ### `history_server` (archive export)
 
@@ -230,16 +260,15 @@ Besides the measurements, each poll also:
 - **sets the inverter clock** once per day (as soon as SNTP time is valid) when it differs by more than 60 s. Differences over a year are treated as a bad read and skipped, unless the inverter clock is before 2020, which means its RTC was reset. An invalid inverter time zone (`0x88888888`) is replaced by the ESP's standard-time offset, because the inverter ignores a set-time request that carries it.
 - **reads the user event log** for the last 7 days every 4th cycle, or every cycle while a fault is active. The newest entry feeds `last_event` / `last_event_code`; `inverter_fault` is on while that entry is an incoming error (category 2, type 0).
 
-### Discovery and Persistence
+### Discovery and Passwords
 
-1. **First boot**: The component runs a GAP discovery scan, finds SMA inverters, connects to each, and creates sensors dynamically.
-2. **NVS caching**: After discovery, inverter MACs are saved to flash (NVS). The ESP32 reboots once after a full poll cycle so Home Assistant sees all sensors in the initial entity list.
-3. **Subsequent boots**: Cached inverters are pre-created during `setup()` before the API connects, so sensors are immediately available to Home Assistant — even if inverters are offline (e.g. nighttime).
-4. **Periodic re-discovery**: Every 5 minutes, the component scans for new inverters. Newly found inverters trigger a one-time reboot to register with HA.
+1. **Declared inverters**: every inverter under `inverters:` is a sub-device with its sensors from the moment the ESP boots, even while the inverter is off (at night), so Home Assistant always sees the full entity list.
+2. **Discovery scan**: with `discovery: true` (the default while `inverters:` is empty) the component scans every 5 minutes and logs each SMA inverter that is not declared yet, together with the YAML to add it. It never creates entities by itself.
+3. **Password cache**: the password that worked for an inverter is saved to flash (NVS) and tried first after the next reboot.
 
 ### Sub-Devices
 
-Each inverter is registered as a separate ESPHome `Device` with a stable ID derived from its MAC address. In Home Assistant, this means:
+Each inverter is declared as a separate ESPHome `Device` at build time, with a stable ID derived from its MAC address. In Home Assistant, this means:
 - Each inverter appears as its own device under the ESP32 hub
 - Sensors are grouped per inverter
 - The parent ESP32 device shows as the "via device"

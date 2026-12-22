@@ -29,7 +29,6 @@ time:
 
 sma_bluetooth:
   id: sma_hub
-  max_devices: 3
   inverters:
     - mac_address: "00:80:25:AA:BB:01"
     - mac_address: "00:80:25:AA:BB:02"

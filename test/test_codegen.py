@@ -1,6 +1,6 @@
 """Generate real ESPHome fixtures and check the capacities shared with core.
 
-Run: uv run --no-project --with esphome==2026.11.2 python -m unittest discover -s test -p test_codegen.py
+Run: uv run --no-project --with esphome==2026.12.1 python -m unittest discover -s test -p test_codegen.py
 """
 
 from pathlib import Path
@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+from esphome.helpers import fnv1a_32bit_hash
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,29 +39,58 @@ class CodegenTests(unittest.TestCase):
         return (source / "esphome/core/defines.h").read_text(), (source / "main.cpp").read_text()
 
     def test_capacities(self):
-        # max_devices=3 reserves 24 sensors, 7 text and 2 binary sensors per inverter;
-        # manual.yaml adds explicit entities on top (4 sensors, 2 text, 1 binary).
+        # Every inverter in `inverters:` gets 24 sensors, 7 text sensors, 2 binary
+        # sensors and a sub-device; manual.yaml declares its entities by hand and
+        # creates no sub-device.
         for fixture, devices, sensors, texts, binaries in [
             ("automatic.yaml", 3, 72, 21, 6),
-            ("manual.yaml", 3, 80, 23, 7),
+            ("manual.yaml", None, 8, 2, 1),
             ("subdevices.yaml", 4, 73, 21, 6),
         ]:
             with self.subTest(fixture=fixture):
                 defines, main = self.generate(fixture)
-                self.assertEqual(re.findall(r"^#define ESPHOME_DEVICE_COUNT (\d+)$", defines, re.M), [str(devices)])
+                counts = re.findall(r"^#define ESPHOME_DEVICE_COUNT (\d+)$", defines, re.M)
+                self.assertEqual(counts, [] if devices is None else [str(devices)])
                 self.assertIn(f"#define ESPHOME_ENTITY_SENSOR_COUNT {sensors}\n", defines)
                 self.assertIn(f"#define ESPHOME_ENTITY_TEXT_SENSOR_COUNT {texts}\n", defines)
                 self.assertIn(f"#define ESPHOME_ENTITY_BINARY_SENSOR_COUNT {binaries}\n", defines)
-                self.assertIn("sma_hub->set_max_devices(3);", main)
-                self.assertNotIn("SMA_DC_IDX_SIGNAL_STRENGTH", defines)
+                self.assertNotIn("max_devices", main)
                 if fixture == "manual.yaml":
                     self.assertNotIn("add_inverter_config", main)
                     self.assertIn("#define USE_SMA_HISTORY_SERVER\n", defines)
                     self.assertIn("sma_hub->set_history_port(8234);", main)
                 else:
+                    self.assertIn("add_inverter_config", main)
                     # The archive export is opt-in: no define, no server task
                     self.assertNotIn("USE_SMA_HISTORY_SERVER", defines)
                     self.assertNotIn("set_history_port", main)
+
+    def test_sub_device_ids_match_run_time_discovery(self):
+        # 1.x derived the sub-device id from the FNV-1a hash of the MAC, so Home
+        # Assistant keeps its devices (and their renames) across the update.
+        _, main = self.generate("automatic.yaml")
+        for mac in ["00:80:25:AA:BB:01", "00:80:25:AA:BB:02", "00:80:25:AA:BB:03"]:
+            clean = mac.replace(":", "")
+            self.assertIn(f"set_device_id({fnv1a_32bit_hash(mac)});", main)
+            self.assertIn(f'set_name("SMA {clean}");', main)
+
+    def test_names_and_optional_sensors(self):
+        defines, main = self.generate("named.yaml")
+        self.assertIn('set_name("Sunny Boy East");', main)
+        self.assertIn('set_name("SMA 008025AABB02");', main)
+        self.assertIn("set_efficiency_sensor", main)
+        self.assertIn("set_grid_standard_sensor", main)
+        self.assertIn("set_dynamic_interval(true)", main)
+        self.assertIn("set_update_interval_ms(30000)", main)
+        # 24 sensors and 7 text sensors per inverter, plus the 4 optional sensors
+        # and 2 optional text sensors of the first one
+        self.assertIn("#define ESPHOME_ENTITY_SENSOR_COUNT 52\n", defines)
+        self.assertIn("#define ESPHOME_ENTITY_TEXT_SENSOR_COUNT 16\n", defines)
+
+    def test_without_inverters_only_discovery_runs(self):
+        defines, main = self.generate("bare.yaml")
+        self.assertIn("sma_hub->set_discovery_enabled(true);", main)
+        self.assertNotIn("USE_DEVICES", defines)
 
     def test_child_relation_is_preserved(self):
         defines, main = self.generate("subdevices.yaml", child=True)

@@ -1,0 +1,5 @@
+packages:
+  base: !include automatic.yaml
+
+sma_bluetooth:
+  inverters: !remove

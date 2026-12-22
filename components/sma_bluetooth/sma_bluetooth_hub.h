@@ -125,7 +125,6 @@ class SmaBluetoothHub : public Component {
   bool is_configured(const uint8_t mac[6]) const;
   const InverterConfig *find_inverter_config(const uint8_t mac[6]) const;
   SmaInverterDevice *find_device_by_mac(const uint8_t mac[6]) const;
-  SmaInverterDevice *create_discovered_device(const uint8_t mac[6], const std::string &bt_name);
   static bool same_mac_(const std::string &a, const std::string &b);
 
   // Night mode
@@ -149,10 +148,10 @@ class SmaBluetoothHub : public Component {
 #endif
 
   // Pre-create devices/sensors during setup (before API connects)
-  void pre_create_devices_();
+  void apply_cached_passwords_();
   std::vector<SmaInverterDevice *> get_devices_() const;
 
-  // NVS cache for discovered inverter MACs (survive reboots)
+  // NVS cache for working inverter passwords (survives reboots)
   void save_cached_inverters_();
   void restore_cached_inverters_();
 
@@ -191,9 +190,7 @@ class SmaBluetoothHub : public Component {
   std::vector<InverterConfig> inverter_configs_;
   std::vector<InverterConfig> cached_inverter_configs_;  // restored from NVS
 
-  // Reboot deferral: wait for a full poll cycle to complete before rebooting
-  std::atomic<bool> reboot_pending_{false};
-  std::atomic<bool> poll_cycle_complete_{false};
+  std::vector<std::string> reported_macs_;  // unconfigured inverters already logged
 
   // Singleton instance for static callbacks
   static SmaBluetoothHub *instance_;

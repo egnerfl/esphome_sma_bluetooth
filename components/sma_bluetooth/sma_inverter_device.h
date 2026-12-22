@@ -27,77 +27,6 @@ namespace sma_bluetooth {
 
 class SmaBluetoothHub;
 
-// Wrapper subclasses for dynamic sensor creation at runtime.
-// Uses configure_entity_() (protected, accessible from subclass) to set name,
-// compute the object_id_hash, and pack device_class/UOM/icon into entity_fields.
-// Optionally assigns sensors to an ESPHome Device for sub-device support.
-
-// Pack device_class, UOM, and icon indices into entity_fields bitfield.
-// Layout: bits 0-7 = dc_idx, 8-15 = uom_idx, 16-23 = icon_idx, 26-27 = entity_category
-static constexpr uint32_t sma_entity_fields(uint8_t dc_idx, uint8_t uom_idx, uint8_t icon_idx,
-                                             uint8_t entity_category = 0) {
-  return (uint32_t(dc_idx) << 0) | (uint32_t(uom_idx) << 8) |
-         (uint32_t(icon_idx) << 16) | (uint32_t(entity_category) << 26);
-}
-
-class DynamicSensor : public sensor::Sensor {
- public:
-#ifdef USE_DEVICES
-  explicit DynamicSensor(const std::string &name, uint32_t entity_fields = 0, Device *device = nullptr)
-#else
-  explicit DynamicSensor(const std::string &name, uint32_t entity_fields = 0)
-#endif
-      : owned_name_(strdup(name.c_str())) {
-    this->configure_entity_(owned_name_, 0, entity_fields);
-#ifdef USE_DEVICES
-    if (device) this->set_device_(device);
-#endif
-  }
-  ~DynamicSensor() { free(owned_name_); }
- protected:
-  char *owned_name_;
-};
-
-#ifdef USE_TEXT_SENSOR
-class DynamicTextSensor : public text_sensor::TextSensor {
- public:
-#ifdef USE_DEVICES
-  explicit DynamicTextSensor(const std::string &name, uint32_t entity_fields = 0, Device *device = nullptr)
-#else
-  explicit DynamicTextSensor(const std::string &name, uint32_t entity_fields = 0)
-#endif
-      : owned_name_(strdup(name.c_str())) {
-    this->configure_entity_(owned_name_, 0, entity_fields);
-#ifdef USE_DEVICES
-    if (device) this->set_device_(device);
-#endif
-  }
-  ~DynamicTextSensor() { free(owned_name_); }
- protected:
-  char *owned_name_;
-};
-#endif
-
-#ifdef USE_BINARY_SENSOR
-class DynamicBinarySensor : public binary_sensor::BinarySensor {
- public:
-#ifdef USE_DEVICES
-  explicit DynamicBinarySensor(const std::string &name, uint32_t entity_fields = 0, Device *device = nullptr)
-#else
-  explicit DynamicBinarySensor(const std::string &name, uint32_t entity_fields = 0)
-#endif
-      : owned_name_(strdup(name.c_str())) {
-    this->configure_entity_(owned_name_, 0, entity_fields);
-#ifdef USE_DEVICES
-    if (device) this->set_device_(device);
-#endif
-  }
-  ~DynamicBinarySensor() { free(owned_name_); }
- protected:
-  char *owned_name_;
-};
-#endif
-
 class SmaInverterDevice {
  public:
   SmaInverterDevice() : data_mutex_(xSemaphoreCreateMutex()) {}
@@ -120,16 +49,10 @@ class SmaInverterDevice {
 #endif
 
   // Called from main loop to publish cached data to ESPHome sensors
-  // Returns true if new auto-sensors were just created (caller should reboot)
-  bool publish_sensors();
+  void publish_sensors();
 
   // Publish 0W to power sensors when inverter is unreachable
   void publish_unavailable();
-
-  // Create auto-sensors for autodiscovery mode
-  void create_auto_sensors(const std::string &prefix);
-  // Mark auto-sensors as created (e.g. for YAML-configured inverters that already have explicit sensors)
-  void skip_auto_sensors() { auto_sensors_created_ = true; }
 
   // Handle missing values (derive power from V*I)
   void handle_missing_values();
@@ -177,6 +100,7 @@ class SmaInverterDevice {
   void set_active_power_sensor_pv(uint8_t pv, sensor::Sensor *s) {
     if (pv < 2) pvs_[pv].active_power = s;
   }
+  void set_total_ac_power_sensor(sensor::Sensor *s) { total_ac_power_ = s; }
   void set_grid_frequency_sensor(sensor::Sensor *s) { grid_frequency_sensor_ = s; }
   void set_today_production_sensor(sensor::Sensor *s) { today_production_ = s; }
   void set_total_energy_production_sensor(sensor::Sensor *s) { total_energy_production_ = s; }
@@ -196,6 +120,7 @@ class SmaInverterDevice {
   void set_device_type_sensor(text_sensor::TextSensor *s) { device_type_ = s; }
   void set_device_class_sensor(text_sensor::TextSensor *s) { device_class_ = s; }
   void set_inverter_time_sensor(text_sensor::TextSensor *s) { inverter_time_sensor_ = s; }
+  void set_mac_address_sensor(text_sensor::TextSensor *s) { mac_address_sensor_ = s; }
   void set_last_event_sensor(text_sensor::TextSensor *s) { last_event_sensor_ = s; }
   void set_grid_standard_sensor(text_sensor::TextSensor *s) { grid_standard_sensor_ = s; }
 #endif
@@ -351,17 +276,6 @@ class SmaInverterDevice {
   uint8_t last_time_sync_day_{0};
   uint8_t event_query_counter_{0};
   bool dynamic_interval_{false};
-
-  // Flag: auto-sensors created (to avoid duplicating)
-  std::atomic<bool> auto_sensors_created_{false};
-
-  // Deferred auto-sensor creation: BT task sets the prefix,
-  // main loop creates & registers the sensors (thread safety).
-  std::string pending_auto_sensor_prefix_;
-
-#ifdef USE_DEVICES
-  Device *ha_device_{nullptr};
-#endif
 };
 
 }  // namespace sma_bluetooth

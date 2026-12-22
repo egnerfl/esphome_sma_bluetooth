@@ -1090,34 +1090,24 @@ void SmaInverterDevice::queue_sample_() {
   xSemaphoreTake(data_mutex_, portMAX_DELAY);
   sample_data_ = inv_data_;
   sample_display_ = disp_data_;
-  if (!auto_sensors_created_ && !inv_data_.DeviceName.empty()) {
-    pending_auto_sensor_prefix_ = name_prefix_;
-    if (pending_auto_sensor_prefix_.empty()) {
-      std::string mac_clean = mac_string_;
-      mac_clean.erase(std::remove(mac_clean.begin(), mac_clean.end(), ':'), mac_clean.end());
-      pending_auto_sensor_prefix_ = "SMA " + mac_clean;
-    }
-  }
   data_fresh_ = true;
   unavailable_pending_ = false;
   xSemaphoreGive(data_mutex_);
 }
 
-bool SmaInverterDevice::publish_sensors() {
-  if (data_mutex_ == nullptr) return false;
+void SmaInverterDevice::publish_sensors() {
+  if (data_mutex_ == nullptr) return;
   InverterData data;
   DisplayData display;
-  std::string prefix;
   xSemaphoreTake(data_mutex_, portMAX_DELAY);
   if (!data_fresh_ && !unavailable_pending_) {
     xSemaphoreGive(data_mutex_);
-    return false;
+    return;
   }
   bool unavailable = unavailable_pending_;
   if (!unavailable) {
     data = sample_data_;
     display = sample_display_;
-    prefix.swap(pending_auto_sensor_prefix_);
   }
   data_fresh_ = false;
   unavailable_pending_ = false;
@@ -1128,12 +1118,9 @@ bool SmaInverterDevice::publish_sensors() {
     for (auto &pv : pvs_) publish_sensor(pv.active_power, 0.0f);
     publish_sensor(total_ac_power_, 0.0f);
     publish_sensor(efficiency_sensor_, 0.0f);
-    return false;
+    return;
   }
-  bool sensors_created = !prefix.empty() && !auto_sensors_created_;
-  if (sensors_created) create_auto_sensors(prefix);
   publish_sample_(data, display);
-  return sensors_created;
 }
 
 void SmaInverterDevice::publish_sample_(const InverterData &inv_data_, const DisplayData &disp_data_) {
@@ -1244,154 +1231,6 @@ void SmaInverterDevice::publish_unavailable() {
   unavailable_pending_ = true;
   xSemaphoreGive(data_mutex_);
 }
-
-// ============================================================
-//  Auto-sensor creation for autodiscovery mode
-// ============================================================
-
-void SmaInverterDevice::create_auto_sensors(const std::string &prefix) {
-  if (auto_sensors_created_) return;
-  auto_sensors_created_ = true;
-
-  ESP_LOGI(TAG, "Creating auto-sensors for '%s'", prefix.c_str());
-
-#ifdef USE_DEVICES
-  // Create a sub-device for this inverter so it appears as a separate device in HA
-  auto *dev = new Device();
-  char *dev_name = strdup(prefix.c_str());
-  dev->set_name(dev_name);
-  dev->set_device_id(fnv1a_hash(mac_string_));
-  App.register_device(dev);
-  ha_device_ = dev;
-  ESP_LOGI(TAG, "Registered sub-device '%s' (id=0x%08X)", prefix.c_str(), fnv1a_hash(mac_string_));
-#endif
-
-  // Pre-compute entity_fields bitfields for each sensor type
-  uint32_t voltage_fields = sma_entity_fields(SMA_DC_IDX_VOLTAGE, SMA_UOM_IDX_V, SMA_ICON_IDX_FLASH);
-  uint32_t current_fields = sma_entity_fields(SMA_DC_IDX_CURRENT, SMA_UOM_IDX_A, SMA_ICON_IDX_FLASH);
-  uint32_t power_fields = sma_entity_fields(SMA_DC_IDX_POWER, SMA_UOM_IDX_W, SMA_ICON_IDX_FLASH);
-  uint32_t freq_fields = sma_entity_fields(SMA_DC_IDX_FREQUENCY, SMA_UOM_IDX_HZ, SMA_ICON_IDX_SINE);
-  uint32_t energy_fields = sma_entity_fields(SMA_DC_IDX_ENERGY, SMA_UOM_IDX_KWH, SMA_ICON_IDX_SOLAR);
-  uint32_t temp_fields = sma_entity_fields(SMA_DC_IDX_TEMPERATURE, SMA_UOM_IDX_C, SMA_ICON_IDX_THERMO);
-  uint32_t signal_fields = sma_entity_fields(0, SMA_UOM_IDX_PERCENT, SMA_ICON_IDX_BT);
-  uint32_t duration_fields = sma_entity_fields(SMA_DC_IDX_DURATION, SMA_UOM_IDX_H, SMA_ICON_IDX_TIMER);
-  // entity_category = 2 (diagnostic) in bits 26-27
-  uint32_t diag_fields = sma_entity_fields(0, 0, 0, 2);
-
-  // Helper: create a sensor with metadata
-  auto make_sensor = [&](sensor::Sensor **target, const std::string &name,
-                         uint32_t fields, sensor::StateClass sc, int8_t decimals) {
-    if (*target == nullptr) {
-#ifdef USE_DEVICES
-      auto *s = new DynamicSensor(name, fields, ha_device_);
-#else
-      auto *s = new DynamicSensor(name, fields);
-#endif
-      s->set_state_class(sc);
-      s->set_accuracy_decimals(decimals);
-      App.register_sensor(s);
-      *target = s;
-      ESP_LOGD(TAG, "  Sensor '%s' key=0x%08X", name.c_str(), s->get_object_id_hash());
-    }
-  };
-
-  // AC phase sensors
-  for (int i = 0; i < 3; i++) {
-    make_sensor(&phases_[i].voltage, "Voltage L" + std::to_string(i + 1),
-                voltage_fields, sensor::STATE_CLASS_MEASUREMENT, 1);
-    make_sensor(&phases_[i].current, "Current L" + std::to_string(i + 1),
-                current_fields, sensor::STATE_CLASS_MEASUREMENT, 2);
-    make_sensor(&phases_[i].active_power, "Power L" + std::to_string(i + 1),
-                power_fields, sensor::STATE_CLASS_MEASUREMENT, 0);
-  }
-
-  // DC PV sensors
-  for (int i = 0; i < 2; i++) {
-    std::string n = std::to_string(i + 1);
-    make_sensor(&pvs_[i].voltage, "DC Voltage MPPT" + n,
-                voltage_fields, sensor::STATE_CLASS_MEASUREMENT, 1);
-    make_sensor(&pvs_[i].current, "DC Current MPPT" + n,
-                current_fields, sensor::STATE_CLASS_MEASUREMENT, 2);
-    make_sensor(&pvs_[i].active_power, "DC Power MPPT" + n,
-                power_fields, sensor::STATE_CLASS_MEASUREMENT, 0);
-  }
-
-  // Scalar sensors
-  make_sensor(&total_ac_power_, "Power",
-              power_fields, sensor::STATE_CLASS_MEASUREMENT, 0);
-  make_sensor(&grid_frequency_sensor_, "Grid Frequency",
-              freq_fields, sensor::STATE_CLASS_MEASUREMENT, 2);
-  make_sensor(&today_production_, "Energy Today",
-              energy_fields, sensor::STATE_CLASS_TOTAL_INCREASING, 2);
-  make_sensor(&total_energy_production_, "Total Energy",
-              energy_fields, sensor::STATE_CLASS_TOTAL_INCREASING, 1);
-  make_sensor(&inverter_module_temp_, "Temperature",
-              temp_fields, sensor::STATE_CLASS_MEASUREMENT, 1);
-  make_sensor(&bt_signal_strength_, "Signal Strength",
-              signal_fields, sensor::STATE_CLASS_MEASUREMENT, 0);
-  make_sensor(&today_generation_time_, "Operating Time",
-              duration_fields, sensor::STATE_CLASS_TOTAL, 0);
-  make_sensor(&total_generation_time_, "Feed-in Time",
-              duration_fields, sensor::STATE_CLASS_TOTAL, 0);
-  make_sensor(&last_event_code_sensor_, "Last Event Code",
-              diag_fields, sensor::STATE_CLASS_NONE, 0);
-
-  // Text sensors (diagnostic category)
-#ifdef USE_TEXT_SENSOR
-  {
-    auto make_ts = [&](text_sensor::TextSensor **target, const std::string &name,
-                       uint32_t fields = 0) {
-      if (*target == nullptr) {
-#ifdef USE_DEVICES
-        auto *s = new DynamicTextSensor(name, fields, ha_device_);
-#else
-        auto *s = new DynamicTextSensor(name, fields);
-#endif
-        App.register_text_sensor(s);
-        *target = s;
-        ESP_LOGD(TAG, "  TextSensor '%s' key=0x%08X", name.c_str(), s->get_object_id_hash());
-      }
-    };
-    make_ts(&status_text_sensor_, "Status");
-    make_ts(&serial_number_, "Serial Number", diag_fields);
-    make_ts(&software_version_, "Firmware Version", diag_fields);
-    make_ts(&device_type_, "Device Type", diag_fields);
-    make_ts(&device_class_, "Device Class", diag_fields);
-    make_ts(&mac_address_sensor_, "MAC Address", diag_fields);
-    make_ts(&last_event_sensor_, "Last Event", diag_fields);
-  }
-#endif
-
-  // Binary sensor (grid relay)
-#ifdef USE_BINARY_SENSOR
-  if (grid_relay_ == nullptr) {
-    uint32_t relay_fields = sma_entity_fields(SMA_DC_IDX_POWER, 0, SMA_ICON_IDX_RELAY);
-#ifdef USE_DEVICES
-    auto *s = new DynamicBinarySensor("Grid Connection", relay_fields, ha_device_);
-#else
-    auto *s = new DynamicBinarySensor("Grid Connection", relay_fields);
-#endif
-    App.register_binary_sensor(s);
-    grid_relay_ = s;
-    ESP_LOGD(TAG, "  BinarySensor 'Grid Connection' key=0x%08X", s->get_object_id_hash());
-  }
-  if (inverter_fault_sensor_ == nullptr) {
-    uint32_t fault_fields = sma_entity_fields(SMA_DC_IDX_PROBLEM, 0, SMA_ICON_IDX_ALERT, 2);
-#ifdef USE_DEVICES
-    auto *s = new DynamicBinarySensor("Fault Active", fault_fields, ha_device_);
-#else
-    auto *s = new DynamicBinarySensor("Fault Active", fault_fields);
-#endif
-    App.register_binary_sensor(s);
-    inverter_fault_sensor_ = s;
-    ESP_LOGD(TAG, "  BinarySensor 'Fault Active' key=0x%08X", s->get_object_id_hash());
-  }
-#endif
-
-  ESP_LOGI(TAG, "Auto-sensors DONE for '%s'. App sensors=%d",
-           prefix.c_str(), (int)App.get_sensors().size());
-}
-
 
 #ifdef USE_SMA_HISTORY_SERVER
 // ============================================================

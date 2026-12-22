@@ -37,18 +37,9 @@ void SmaBluetoothHub::setup() {
     passwords_.push_back("1111");
   }
 
-  // Restore cached inverter MACs from NVS (for autodiscovery persistence across reboots).
-  // With discovery disabled, every inverter comes from configuration. Wipe NVS cache
-  // to prevent unbounded growth across reboots.
-  if (discovery_enabled_) {
-    restore_cached_inverters_();
-  } else {
-    erase_nvs_cache();
-  }
-
-  // Pre-create devices + sensors for all known inverters (configured or cached)
-  // so they are registered BEFORE the API sends list_entities to HA.
-  pre_create_devices_();
+  // Restore working passwords cached by an earlier run
+  restore_cached_inverters_();
+  apply_cached_passwords_();
 
   if (!init_bt_stack()) {
     ESP_LOGE(TAG, "BT stack init failed");
@@ -81,32 +72,7 @@ void SmaBluetoothHub::loop() {
   App.feed_wdt();
 
   // Publish sensor data from any device that has fresh data
-  bool new_sensors_created = false;
-  for (auto *device : get_devices_()) {
-    if (device->publish_sensors()) new_sensors_created = true;
-  }
-
-  // If new auto-sensors were just created at runtime, wait for the BT task to
-  // finish one full poll cycle before rebooting. This minimizes reboot count by
-  // letting all discovered inverters create their sensors in one pass.
-  if (new_sensors_created) {
-    reboot_pending_ = true;
-    poll_cycle_complete_ = false;  // clear stale signal from previous cycle
-    ESP_LOGI(TAG, "New sensors created — will reboot after current poll cycle completes...");
-  }
-
-  if (reboot_pending_ && poll_cycle_complete_ && !should_stop()) {
-    poll_cycle_complete_ = false;
-    reboot_pending_ = false;
-    ESP_LOGW(TAG, "Poll cycle complete — rebooting in 3s so Home Assistant discovers all sensors...");
-    this->set_timeout("reboot_for_sensors", 3000, [this]() {
-      if (should_stop()) {
-        reboot_pending_ = true;
-        return;
-      }
-      App.safe_reboot();
-    });
-  }
+  for (auto *device : get_devices_()) device->publish_sensors();
 
   // Monitor task health
   if (task_error_) {
@@ -134,15 +100,15 @@ void SmaBluetoothHub::set_paused(bool paused) {
 void SmaBluetoothHub::dump_config() {
   ESP_LOGCONFIG(TAG, "SMA Bluetooth Hub:");
   ESP_LOGCONFIG(TAG, "  Discovery: %s", discovery_enabled_ ? "enabled" : "disabled");
-  ESP_LOGCONFIG(TAG, "  Query delay: %u ms", query_delay_ms_);
-  ESP_LOGCONFIG(TAG, "  Inter-inverter delay: %u ms", inter_inverter_delay_ms_);
+  ESP_LOGCONFIG(TAG, "  Query delay: %u ms", (unsigned) query_delay_ms_);
+  ESP_LOGCONFIG(TAG, "  Inter-inverter delay: %u ms", (unsigned) inter_inverter_delay_ms_);
   ESP_LOGCONFIG(TAG, "  Default passwords: %d configured", (int)passwords_.size());
   ESP_LOGCONFIG(TAG, "  Inverter configs: %d", (int)inverter_configs_.size());
   ESP_LOGCONFIG(TAG, "  Registered devices: %d", (int)get_devices_().size());
 #ifdef USE_SMA_HISTORY_SERVER
   ESP_LOGCONFIG(TAG, "  Archive export: http://<device>:%u/history", history_port_);
 #endif
-  ESP_LOGCONFIG(TAG, "  Free heap: %u bytes", esp_get_free_heap_size());
+  ESP_LOGCONFIG(TAG, "  Free heap: %u bytes", (unsigned) esp_get_free_heap_size());
 }
 
 void SmaBluetoothHub::register_device(SmaInverterDevice *device) {
@@ -605,23 +571,19 @@ void SmaBluetoothHub::run_discovery_scan() {
   auto discovered = discovered_;
   xSemaphoreGive(device_mutex_);
   for (const auto &disc : discovered) {
-    // Check configured inverters list
-    if (!inverter_configs_.empty() && !is_configured(disc.mac)) {
-      ESP_LOGD(TAG, "Skipping %s (not in inverters list)", disc.name.c_str());
-      continue;
-    }
+    if (find_device_by_mac(disc.mac) != nullptr) continue;  // already declared in inverters:
 
-    // Check if already registered
-    if (find_device_by_mac(disc.mac) != nullptr) {
-      ESP_LOGD(TAG, "Device %s already registered", disc.name.c_str());
-      continue;
+    char mac_str[18];
+    snprintf(mac_str, sizeof(mac_str), "%02X:%02X:%02X:%02X:%02X:%02X", disc.mac[0], disc.mac[1], disc.mac[2],
+             disc.mac[3], disc.mac[4], disc.mac[5]);
+    bool known = false;
+    for (const auto &seen : reported_macs_) {
+      if (same_mac_(seen, mac_str)) { known = true; break; }
     }
-
-    // Create new device
-    auto *dev = create_discovered_device(disc.mac, disc.name);
-    if (dev) {
-      ESP_LOGD(TAG, "Auto-registered device: %s", disc.name.c_str());
-    }
+    if (known) continue;
+    reported_macs_.push_back(mac_str);
+    ESP_LOGW(TAG, "Found SMA inverter '%s'. Add it to the configuration to get its sensors:", disc.name.c_str());
+    ESP_LOGW(TAG, "  sma_bluetooth:\n    inverters:\n      - mac_address: \"%s\"", mac_str);
   }
 }
 
@@ -644,37 +606,6 @@ SmaInverterDevice *SmaBluetoothHub::find_device_by_mac(const uint8_t mac[6]) con
     if (memcmp(dev->bt_address(), mac, 6) == 0) return dev;
   }
   return nullptr;
-}
-
-SmaInverterDevice *SmaBluetoothHub::create_discovered_device(const uint8_t mac[6],
-                                                               const std::string &bt_name) {
-  if (get_devices_().size() >= max_devices_) {
-    ESP_LOGW(TAG, "Discovery reached max_devices=%u", (unsigned)max_devices_);
-    return nullptr;
-  }
-  auto *dev = new SmaInverterDevice();
-
-  char mac_str[18];
-  snprintf(mac_str, sizeof(mac_str), "%02X:%02X:%02X:%02X:%02X:%02X",
-           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-  dev->set_mac_address(std::string(mac_str));
-
-  // Check inverter configs for per-inverter settings
-  const auto *cfg = find_inverter_config(mac);
-  if (cfg) {
-    if (!cfg->password.empty()) {
-      dev->set_password(cfg->password);
-    }
-    if (!cfg->name.empty()) {
-      dev->set_name_prefix(cfg->name);
-    }
-  }
-
-  // If no name prefix set from user config, leave it empty.
-  // poll() will use serial number once it's known.
-
-  register_device(dev);
-  return dev;
 }
 
 void SmaBluetoothHub::trigger_discovery() {
@@ -815,10 +746,10 @@ void SmaBluetoothHub::bt_task_loop() {
         }
         if (device->consecutive_errors() <= 3) {
           ESP_LOGD(TTAG, "Poll failed for %s (errors: %u)",
-                   device->mac_string().c_str(), device->consecutive_errors());
+                   device->mac_string().c_str(), (unsigned) device->consecutive_errors());
         } else {
           ESP_LOGW(TTAG, "Poll failed for %s (errors: %u)",
-                   device->mac_string().c_str(), device->consecutive_errors());
+                   device->mac_string().c_str(), (unsigned) device->consecutive_errors());
         }
 
       }
@@ -831,15 +762,12 @@ void SmaBluetoothHub::bt_task_loop() {
       }
     }
 
-    // Signal main loop that one full pass through all devices is done.
-    // Never schedule the discovery reboot while a user has paused polling.
     if (any_polled && !should_stop()) {
       // Save working passwords to NVS after first successful cycle
-      if (!nvs_passwords_saved || reboot_pending_) {
+      if (!nvs_passwords_saved) {
         save_cached_inverters_();
         nvs_passwords_saved = true;
       }
-      poll_cycle_complete_ = true;
     }
 
     if (!any_polled) {
@@ -869,7 +797,6 @@ bool SmaBluetoothHub::same_mac_(const std::string &a, const std::string &b) {
 }
 
 void SmaBluetoothHub::save_cached_inverters_() {
-  if (!discovery_enabled_) return;  // Cache only serves discovery mode
   nvs_handle_t handle;
   esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
   if (err != ESP_OK) {
@@ -972,79 +899,20 @@ void SmaBluetoothHub::restore_cached_inverters_() {
 }
 
 // ============================================================
-//  Pre-create devices + sensors during setup()
+//  Cached working passwords
 // ============================================================
 
-void SmaBluetoothHub::pre_create_devices_() {
-  // Devices registered by the sensor: platform already have YAML-configured
-  // sensors; mark auto-sensors as created so the first poll does not create
-  // duplicates or trigger an unnecessary reboot.
-  for (auto *dev : devices_) dev->skip_auto_sensors();
-
-  // Merge configured inverters and cached (discovered) inverters.
-  // Configured entries take priority; cached ones fill in the rest.
-  std::vector<InverterConfig *> to_create;
-
-  ESP_LOGD(TAG, "pre_create_devices_: %d configured, %d cached",
-           (int)inverter_configs_.size(), (int)cached_inverter_configs_.size());
-
-  for (auto &cfg : inverter_configs_) {
-    to_create.push_back(&cfg);
-  }
-
-  for (auto &cached : cached_inverter_configs_) {
-    // Skip if already in configured list
-    bool already = false;
-    for (const auto &cfg : inverter_configs_) {
-      if (same_mac_(cfg.mac_string, cached.mac_string)) {
-        already = true;
-        break;
-      }
-    }
-    // Also check against devices registered directly by sensor: platform
-    for (const auto *dev : devices_) {
-      if (same_mac_(dev->mac_string(), cached.mac_string)) { already = true; break; }
-    }
-    for (const auto *q : to_create) {
-      if (same_mac_(q->mac_string, cached.mac_string)) { already = true; break; }
-    }
-    if (!already) {
-      to_create.push_back(&cached);
-    }
-  }
-
-  ESP_LOGD(TAG, "pre_create_devices_: will create %d device(s)", (int)to_create.size());
-
-  for (auto *cfg : to_create) {
-    if (find_device_by_mac(cfg->mac) != nullptr) continue;
-    if (get_devices_().size() >= max_devices_) {
-      ESP_LOGW(TAG, "Configured/cached inverters exceed max_devices=%u", (unsigned)max_devices_);
+void SmaBluetoothHub::apply_cached_passwords_() {
+  for (auto *dev : devices_) {
+    if (dev->has_password()) continue;
+    for (const auto &cached : cached_inverter_configs_) {
+      if (cached.password.empty() || !same_mac_(cached.mac_string, dev->mac_string())) continue;
+      dev->set_working_password(cached.password);
       break;
     }
-    // Create the device
-    auto *dev = new SmaInverterDevice();
-    dev->set_mac_address(cfg->mac_string);
-    if (!cfg->password.empty()) {
-      if (cfg->password_from_cache) dev->set_working_password(cfg->password);
-      else dev->set_password(cfg->password);
-    }
-    if (!cfg->name.empty()) dev->set_name_prefix(cfg->name);
-
-    // Build device name: user-configured name > MAC (always stable)
-    std::string prefix;
-    if (!cfg->name.empty()) {
-      prefix = cfg->name;
-    } else {
-      // MAC without colons for clean entity IDs
-      std::string mac_clean = cfg->mac_string;
-      mac_clean.erase(std::remove(mac_clean.begin(), mac_clean.end(), ':'), mac_clean.end());
-      prefix = "SMA " + mac_clean;
-    }
-    dev->create_auto_sensors(prefix);
-
-    register_device(dev);
-    ESP_LOGI(TAG, "Pre-created device + sensors: '%s' (%s)",
-             prefix.c_str(), cfg->mac_string.c_str());
+  }
+  if (devices_.empty()) {
+    ESP_LOGW(TAG, "No inverters configured. Discovery logs nearby inverters; list them under 'inverters:'.");
   }
 }
 
