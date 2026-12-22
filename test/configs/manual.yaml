@@ -4,6 +4,8 @@ packages:
 sma_bluetooth:
   discovery: false
   inverters: !remove
+  history_server:
+    port: 8234
 
 sensor:
   - platform: sma_bluetooth
