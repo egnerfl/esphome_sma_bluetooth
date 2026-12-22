@@ -2,7 +2,7 @@
 
 ESPHome external component for reading data from SMA solar inverters via Bluetooth Classic. Supports **multiple inverters** on a single ESP32 — each inverter you list appears as a **separate sub-device** in Home Assistant with its full sensor set.
 
-> **Version 2.0 is a breaking change.** ESPHome 2026.12 no longer allows creating entities at run time, so inverters must now be listed under `inverters:`. See [Upgrading from 1.x](#upgrading-from-1x).
+> **Version 2.0 is a breaking change.** ESPHome 2026.12 no longer allows creating entities at run time, so inverters must now be listed under `inverters:` (works on ESPHome 2025.8 and newer). See [Upgrading from 1.x](#upgrading-from-1x).
 
 ## Features
 
@@ -20,7 +20,7 @@ ESPHome external component for reading data from SMA solar inverters via Bluetoo
 
 - **ESP32 (original only)** — ESP32-S2/S3/C3/C6 do NOT support Bluetooth Classic
 - **ESP-IDF framework** (not Arduino)
-- **ESPHome 2026.12.0+** (entities are declared at build time; use release `v1.x` for older ESPHome versions)
+- **ESPHome 2025.8+**, tested in CI against 2025.8, 2025.12, 2026.6, 2026.11, 2026.12 and the latest release (entities are declared at build time)
 - **Home Assistant 2025.7.0+** (for sub-device display)
 
 ## Quick Start
@@ -140,7 +140,7 @@ sma_bluetooth:
 
 ## Upgrading from 1.x
 
-Version 2.0 needs ESPHome 2026.12 or newer. Run-time discovery of entities is gone, because ESPHome no longer lets a component create entities or devices while the device runs.
+Version 2.0 works on ESPHome 2025.8 and newer, including 2026.12. Run-time discovery of entities is gone, because ESPHome no longer lets a component create entities or devices while the device runs.
 
 1. Read the MAC of each inverter. Your existing sub-devices in Home Assistant are named `SMA <MAC without colons>`, for example `SMA 0080251AF252` is `00:80:25:1A:F2:52`.
 2. List every inverter under `inverters:`. Without a `name:` the sub-device keeps the 1.x name `SMA <MAC>`.
@@ -149,7 +149,7 @@ Version 2.0 needs ESPHome 2026.12 or newer. Run-time discovery of entities is go
 
 Home Assistant keeps the sub-devices (including renames you made in HA), because their device IDs are derived from the MAC exactly as before. Entity names are unchanged, but ESPHome 2026.12 itself changes how entity keys are computed, so check the entities and energy dashboard after the first update.
 
-To stay on ESPHome 2026.11 or older, pin `@v1.0.0`.
+To keep run-time discovery, pin `@v1.0.0`. It only builds on ESPHome 2026.11 and older.
 
 ### `history_server` (archive export)
 

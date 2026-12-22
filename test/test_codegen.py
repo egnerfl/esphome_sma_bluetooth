@@ -1,6 +1,6 @@
 """Generate real ESPHome fixtures and check the capacities shared with core.
 
-Run: uv run --no-project --with esphome==2026.12.1 python -m unittest discover -s test -p test_codegen.py
+Run: uv run --no-project --with esphome==2026.12.2 python -m unittest discover -s test -p test_codegen.py
 """
 
 from pathlib import Path
@@ -17,6 +17,13 @@ from esphome.helpers import fnv1a_32bit_hash
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def relation_supported():
+    import inspect
+    import esphome.core.config as core_config
+
+    return "relation" in inspect.getsource(core_config)
+
+
 class CodegenTests(unittest.TestCase):
     def generate(self, fixture, child=False):
         work = tempfile.TemporaryDirectory(prefix="sma-codegen-")
@@ -26,9 +33,11 @@ class CodegenTests(unittest.TestCase):
                         ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(ROOT / "test/configs", root / "test/configs",
                         ignore=shutil.ignore_patterns(".esphome"))
-        if child:
+        if relation_supported():
+            # Newer ESPHome requires a relation on user-defined devices, older ones reject it
             config = root / "test/configs/subdevices.yaml"
-            config.write_text(config.read_text().replace("relation: via", "relation: child"))
+            relation = "child" if child else "via"
+            config.write_text(config.read_text().replace("name: Auxiliary\n", f"name: Auxiliary\n      relation: {relation}\n"))
         result = subprocess.run(
             [sys.executable, "-m", "esphome", "compile", "--only-generate",
              str(root / "test/configs" / fixture)],
@@ -93,6 +102,8 @@ class CodegenTests(unittest.TestCase):
         self.assertNotIn("USE_DEVICES", defines)
 
     def test_child_relation_is_preserved(self):
+        if not relation_supported():
+            self.skipTest("this ESPHome has no device relations")
         defines, main = self.generate("subdevices.yaml", child=True)
         self.assertIn("#define USE_DEVICE_RELATION\n", defines)
         self.assertRegex(main, r"auxiliary->set_relation\([^;]*DEVICE_RELATION_CHILD\);")

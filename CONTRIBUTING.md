@@ -29,7 +29,7 @@ platformio.ini                # PlatformIO build/test configuration
 ## Running Tests
 
 The regression fixtures exercise generated inverter entities, explicit sensors, and
-additional user-defined subdevices against ESPHome 2026.12.1. To run the same
+additional user-defined subdevices against ESPHome 2026.12.1 (CI also runs 2025.8 up to the latest release). To run the same
 checks as CI with uv:
 
 ```bash

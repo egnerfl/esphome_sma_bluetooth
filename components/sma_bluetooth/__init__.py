@@ -29,8 +29,13 @@ from esphome.const import (
     __version__ as ESPHOME_VERSION,
 )
 from esphome.core import CORE, coroutine_with_priority
-from esphome.core.app_lists import add_to_list
 from esphome.helpers import fnv1a_32bit_hash
+
+try:
+    # ESPHome 2026.12+: devices and entities are const lists built at codegen
+    from esphome.core.app_lists import add_to_list as _add_to_app_list
+except ImportError:  # older ESPHome registers devices with App.register_device
+    _add_to_app_list = None
 
 CODEOWNERS = ["@egnerfl"]
 DEPENDENCIES = ["esp32"]
@@ -58,7 +63,7 @@ CONF_OPTIONAL_SENSORS = "optional_sensors"
 
 _LOGGER = logging.getLogger(__name__)
 
-MIN_ESPHOME_VERSION = (2026, 12)
+MIN_ESPHOME_VERSION = (2025, 8)  # first release with per-device entity names
 
 InverterConfig = sma_bluetooth_ns.struct("InverterConfig")
 
@@ -112,8 +117,7 @@ def _validate_config(config):
         current = MIN_ESPHOME_VERSION
     if current < MIN_ESPHOME_VERSION:
         raise cv.Invalid(
-            "sma_bluetooth 2.x needs ESPHome 2026.12 or newer. "
-            "Pin the component to a 1.x release to stay on an older ESPHome."
+            "sma_bluetooth needs ESPHome 2025.8 or newer (entity names are per sub-device)."
         )
     macs = [entry[CONF_MAC_ADDRESS] for entry in config.get(CONF_INVERTERS, [])]
     if len(macs) != len(set(macs)):
@@ -281,7 +285,10 @@ async def _build_inverter(hub, entry):
     dev = cg.new_Pvariable(dev_id)
     cg.add(dev.set_device_id(fnv1a_32bit_hash(mac)))
     cg.add(dev.set_name(device_name))
-    add_to_list("DEVICE", dev)
+    if _add_to_app_list is not None:
+        _add_to_app_list("DEVICE", dev)
+    else:
+        cg.add(cg.App.register_device(dev))
 
     inv = cg.new_Pvariable(
         core.ID(f"{id_base}_inverter", is_declaration=True, type=SmaInverterDevice)
@@ -327,11 +334,19 @@ async def _build_inverter(hub, entry):
 
 
 @coroutine_with_priority(-1000)
-async def _fix_device_relations():
+async def _finalize_devices(inverter_count):
+    configured = CORE.config["esphome"].get("devices", [])
+
+    if _add_to_app_list is None:
+        # Older ESPHome counts only the devices of its own `devices:` list
+        CORE.defines.difference_update(
+            {d for d in CORE.defines if d.name == "ESPHOME_DEVICE_COUNT"}
+        )
+        cg.add_define("ESPHOME_DEVICE_COUNT", len(configured) + inverter_count)
+
     # When every user-defined device is a child, ESPHome compiles the relation
     # as a constant. Our inverters are separate devices reached via this node,
     # so switch to per-device relations.
-    configured = CORE.config["esphome"].get("devices", [])
     if not any(d.get("relation") == "child" for d in configured):
         return
     CORE.defines.difference_update(
@@ -371,7 +386,7 @@ async def to_code(config):
         cg.add(var.add_password(pw))
 
     # Add BT Classic sdkconfig options for ESP-IDF
-    from esphome.components.esp32 import add_idf_sdkconfig_option, request_bluetooth
+    from esphome.components.esp32 import add_idf_sdkconfig_option
 
     add_idf_sdkconfig_option("CONFIG_BT_ENABLED", True)
     add_idf_sdkconfig_option("CONFIG_BT_BLUEDROID_ENABLED", True)
@@ -379,13 +394,18 @@ async def to_code(config):
     add_idf_sdkconfig_option("CONFIG_BT_SPP_ENABLED", True)
     add_idf_sdkconfig_option("CONFIG_BTDM_CTRL_MODE_BR_EDR_ONLY", True)
     add_idf_sdkconfig_option("CONFIG_BT_BLE_ENABLED", False)
-    # Remove 'bt' from ESPHome's default IDF component exclusion list so its
-    # headers (esp_bt.h etc.) are on the include path during compilation.
-    request_bluetooth()
+    # Newer ESPHome excludes the IDF 'bt' component by default; ask for it so its
+    # headers (esp_bt.h etc.) are on the include path. Older versions have no such helper.
+    try:
+        from esphome.components.esp32 import request_bluetooth
+    except ImportError:
+        request_bluetooth = None
+    if request_bluetooth is not None:
+        request_bluetooth()
 
     if inverters:
         # Each inverter is a separate sub-device in Home Assistant
         cg.add_define("USE_DEVICES")
         for entry in inverters:
             await _build_inverter(var, entry)
-        CORE.add_job(_fix_device_relations)
+        CORE.add_job(_finalize_devices, len(inverters))

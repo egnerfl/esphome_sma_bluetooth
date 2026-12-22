@@ -2,7 +2,7 @@
 
 ## 2.0.0
 
-**Breaking.** Needs ESPHome 2026.12 or newer. Use `v1.0.0` for older ESPHome versions.
+**Breaking.** Inverters must be listed in the configuration. Works on ESPHome 2025.8 and newer, including 2026.12.
 
 ESPHome 2026.12 builds the lists of entities and devices at code generation and rejects `App.register_sensor`, `register_text_sensor`, `register_binary_sensor` and `register_device` at compile time. Run-time discovery of entities (issue #11) is therefore replaced by entities generated from the configuration.
 
