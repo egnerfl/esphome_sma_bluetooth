@@ -14,6 +14,7 @@ CONF_DEVICE_TYPE = "device_type"
 CONF_DEVICE_CLASS = "device_class"
 CONF_INVERTER_TIME = "inverter_time"
 CONF_LAST_EVENT = "last_event"
+CONF_GRID_STANDARD = "grid_standard"
 
 CONFIG_SCHEMA = cv.Schema(
     {
@@ -28,6 +29,10 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_INVERTER_TIME): text_sensor.text_sensor_schema(),
         cv.Optional(CONF_LAST_EVENT): text_sensor.text_sensor_schema(
             icon="mdi:bell-alert",
+        ),
+        cv.Optional(CONF_GRID_STANDARD): text_sensor.text_sensor_schema(
+            icon="mdi:shield-check",
+            entity_category="diagnostic",
         ),
     }
 )
@@ -69,3 +74,7 @@ async def to_code(config):
     if CONF_LAST_EVENT in config:
         sens = await text_sensor.new_text_sensor(config[CONF_LAST_EVENT])
         cg.add(var.set_last_event_sensor(sens))
+
+    if CONF_GRID_STANDARD in config:
+        sens = await text_sensor.new_text_sensor(config[CONF_GRID_STANDARD])
+        cg.add(var.set_grid_standard_sensor(sens))

@@ -38,10 +38,10 @@ class CodegenTests(unittest.TestCase):
 
     def test_capacities(self):
         # max_devices=3 reserves 24 sensors, 7 text and 2 binary sensors per inverter;
-        # manual.yaml adds one explicit entity of each kind on top.
+        # manual.yaml adds explicit entities on top (4 sensors, 2 text, 1 binary).
         for fixture, devices, sensors, texts, binaries in [
             ("automatic.yaml", 3, 72, 21, 6),
-            ("manual.yaml", 3, 77, 22, 7),
+            ("manual.yaml", 3, 80, 23, 7),
             ("subdevices.yaml", 4, 73, 21, 6),
         ]:
             with self.subTest(fixture=fixture):
