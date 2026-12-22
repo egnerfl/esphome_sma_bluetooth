@@ -619,6 +619,17 @@ void test_event_code_lookup_falls_back_to_category() {
     TEST_ASSERT_EQUAL_STRING("Info 4711", lookup_event_code(4711).c_str());
 }
 
+void test_conversion_efficiency_needs_enough_dc_power() {
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 95.0f, conversion_efficiency(950.0f, 1000.0f));
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, conversion_efficiency(0.0f, 500.0f));     // not feeding
+    TEST_ASSERT_TRUE(conversion_efficiency(40.0f, 60.0f) < 0.0f);          // too little DC to be meaningful
+    TEST_ASSERT_EQUAL_FLOAT(100.0f, conversion_efficiency(1050.0f, 1000.0f));  // clamped (unsynchronised samples)
+}
+
+void test_grid_standard_codes_are_named() {
+    TEST_ASSERT_EQUAL_STRING("[DE] VDE-AR-N4105", lookup_status_code(7510).c_str());
+}
+
 int main(int argc, char **argv) {
     UNITY_BEGIN();
 
@@ -688,6 +699,8 @@ int main(int argc, char **argv) {
     RUN_TEST(test_event_record_layout_matches_wire_format);
     RUN_TEST(test_event_flags_classify_active_faults);
     RUN_TEST(test_event_code_lookup_falls_back_to_category);
+    RUN_TEST(test_conversion_efficiency_needs_enough_dc_power);
+    RUN_TEST(test_grid_standard_codes_are_named);
     RUN_TEST(test_spp_success_and_failed_open_allow_next_peer);
     RUN_TEST(test_spp_cancelled_discovery_waits_for_callback);
     RUN_TEST(test_spp_cancelled_open_rejects_late_success);

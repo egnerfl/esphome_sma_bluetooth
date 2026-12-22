@@ -22,6 +22,13 @@ sensor:
       name: Manual daily energy
     last_event_code:
       name: Manual last event code
+    efficiency:
+      name: Manual efficiency
+    insulation_resistance:
+      name: Manual insulation resistance
+    residual_current:
+      name: Manual residual current
+    dynamic_interval: true
 
 text_sensor:
   - platform: sma_bluetooth
@@ -29,6 +36,8 @@ text_sensor:
     mac_address: "00:80:25:AA:BB:01"
     last_event:
       name: Manual last event
+    grid_standard:
+      name: Manual grid standard
 
 binary_sensor:
   - platform: sma_bluetooth

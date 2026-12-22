@@ -139,6 +139,9 @@ sma_bluetooth:
 | `today_generation_time` | h | Operating time |
 | `total_generation_time` | h | Feed-in time |
 | `last_event_code` | — | Code of the newest event-log entry (diagnostic) |
+| `efficiency` | % | AC/DC conversion efficiency (only published with ≥ 100 W DC; 0 while not feeding) |
+| `insulation_resistance` | kΩ | PV array insulation resistance (Riso), if the inverter reports it |
+| `residual_current` | mA | Residual / leakage current, if the inverter reports it |
 
 ### Text Sensor Platform
 
@@ -152,6 +155,7 @@ sma_bluetooth:
 | `mac_address` | Bluetooth MAC address |
 | `inverter_time` | Inverter clock |
 | `last_event` | Newest event-log entry as text, e.g. `Time adjusted / new time` |
+| `grid_standard` | Configured country / grid standard (e.g. `[DE] VDE-AR-N4105`), read once, if the inverter reports it |
 
 ### Binary Sensor Platform
 
@@ -169,6 +173,10 @@ The ESP32 can only maintain one Bluetooth Classic SPP connection at a time. This
 ```
 
 A full cycle for 3 inverters takes ~45-60 seconds.
+
+With `dynamic_interval: true` on the sensor platform, an inverter is polled at its `update_interval` only while it feeds more than 50 W; otherwise every 2× the interval, but at least every 5 minutes (dawn, dusk, overcast days).
+
+Insulation resistance, residual current and grid standard are not available on every model (for example the SB x000TL-20/-21 answer these queries with an error). The queries are treated as optional, and the sensors simply stay `unknown`.
 
 Besides the measurements, each poll also:
 

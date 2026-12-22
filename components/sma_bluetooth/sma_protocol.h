@@ -107,6 +107,8 @@ enum getInverterDataType {
   BatteryInfo         = 1 << 15,
   InverterTemp        = 1 << 16,
   MeteringGridMsTotW  = 1 << 17,
+  SpotRiso            = 1 << 18,
+  GridStandard        = 1 << 19,
 };
 
 // ---------------------------------------------------------------------------
@@ -116,6 +118,8 @@ enum LriDef {
   OperationHealth                = 0x2148,
   CoolsysTmpNom                 = 0x2377,
   DcMsWatt                      = 0x251E,
+  IsolationFltA                 = 0x254E,
+  IsolationLeakRis              = 0x254F,
   MeteringTotWhOut               = 0x2601,
   MeteringDyWhOut                = 0x2622,
   GridMsTotW                     = 0x263F,
@@ -166,6 +170,7 @@ enum LriDef {
   BatTmpVal                      = 0x495B,
   BatVol                         = 0x495C,
   BatAmp                         = 0x495D,
+  GridGuardCntry                 = 0x671E,
   NameplateLocation              = 0x821E,
   NameplateMainModel             = 0x821F,
   NameplateModel                 = 0x8220,
@@ -220,6 +225,7 @@ struct InverterData {
   std::string SWVersion;
   uint32_t DeviceType{0};
   uint32_t DeviceClass{0};
+  uint32_t GridStandard{0};
   std::string InverterTimestamp;
   // Newest entry of the user event log (set by the BT task, published from the snapshot)
   uint16_t LastEventCode{0};
@@ -268,6 +274,8 @@ struct DisplayData {
   float GridFreq{0};
   float EToday{0};
   float ETotal{0};
+  float Riso{0};                  // kOhm, 0 = not reported
+  float ResidualCurrent{-1.0f};   // mA, < 0 = not reported
   bool  needsMissingValues{false};
 };
 
@@ -736,6 +744,23 @@ static const StatusCode STATUS_CODES[] = {
     {9494, "STP 25-US-50"}, {9495, "STP 24-US-50"},
     {9496, "STP 20-US-50"}, {9497, "STP 15-US-50"},
     {9498, "STP 12-US-50"},
+    // Country / grid standards (GridGuard.Cntry)
+    {438, "[DE] VDE0126-1-1"},
+    {439, "[DE] VDE0126-1-1 Sonder"},
+    {559, "[FR] VDE0126-1-1 B"},
+    {7506, "[DE] VDE0126-1-1/UTE"},
+    {7510, "[DE] VDE-AR-N4105"},
+    {7513, "[DE] VDE-AR-N4105-MP"},
+    {7514, "[DE] VDE-AR-N4105-HP"},
+    {7543, "[CH] VDE0126-1-1-CH"},
+    {7544, "[DK] VDE-AR-N4105-DK"},
+    {7545, "[DE] VDE-AR-N4105-MC"},
+    {7584, "[DE] VDE-AR-N4105:2018 >4.6kVA"},
+    {7585, "[DE] VDE-AR-N4105:2018 Speicher >4.6kVA"},
+    {7586, "[DE] VDE-AR-N4105:2018 <=4.6kVA"},
+    {7587, "[DE] VDE-AR-N4105:2018 Speicher <=4.6kVA"},
+    {7588, "[DE] VDE-AR-N4110:2018"},
+    {7617, "[DE] VDE-AR-N4120:2018"},
 };
 static const size_t STATUS_CODES_SIZE = sizeof(STATUS_CODES) / sizeof(STATUS_CODES[0]);
 
@@ -802,6 +827,15 @@ inline std::string lookup_event_code(uint16_t code, uint8_t category = 0) {
   return std::string(cat_str) + " " + std::to_string(code);
 }
 
+// AC/DC conversion efficiency in percent. Returns < 0 when there is too little DC power
+// (< 100 W) for a meaningful value; 0 when the inverter feeds nothing.
+inline float conversion_efficiency(float pac_w, float pdc_w) {
+  if (pac_w <= 0.0f) return 0.0f;
+  if (pdc_w < 100.0f) return -1.0f;
+  float eta = pac_w / pdc_w * 100.0f;
+  return eta > 100.0f ? 100.0f : eta;
+}
+
 // Query type tables — which data types to query in each cycle
 static const getInverterDataType FAST_QUERY_TYPES[] = {
     SpotDCPower, SpotDCVoltage, SpotACPower,
@@ -811,18 +845,18 @@ static const getInverterDataType FAST_QUERY_TYPES[] = {
 static const int NUM_FAST_TYPES = sizeof(FAST_QUERY_TYPES) / sizeof(FAST_QUERY_TYPES[0]);
 
 static const getInverterDataType SLOW_QUERY_TYPES[] = {
-    DeviceStatus, GridRelayStatus, InverterTemp,
+    DeviceStatus, GridRelayStatus, InverterTemp, SpotRiso,
 };
 static const int NUM_SLOW_TYPES = sizeof(SLOW_QUERY_TYPES) / sizeof(SLOW_QUERY_TYPES[0]);
 
 static const getInverterDataType ONCE_QUERY_TYPES[] = {
-    TypeLabel, SoftwareVersion,
+    TypeLabel, SoftwareVersion, GridStandard,
 };
 static const int NUM_ONCE_TYPES = sizeof(ONCE_QUERY_TYPES) / sizeof(ONCE_QUERY_TYPES[0]);
 
 // Data types where errors are non-fatal (inverter may not support them)
 static const getInverterDataType IGNORABLE_ERROR_TYPES[] = {
-    InverterTemp, MeteringGridMsTotW,
+    InverterTemp, MeteringGridMsTotW, SpotRiso, GridStandard,
 };
 static const int NUM_IGNORABLE = sizeof(IGNORABLE_ERROR_TYPES) / sizeof(IGNORABLE_ERROR_TYPES[0]);
 
