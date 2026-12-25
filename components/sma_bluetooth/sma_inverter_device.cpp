@@ -357,12 +357,18 @@ E_RC SmaInverterDevice::logon(SmaBluetoothHub *hub, const char *password, uint8_
   write_packet_length(pkt_buf_);
   hub->bt_send_packet(pkt_buf_, pkt_buf_pos_);
 
-  E_RC rc = get_packet(hub, FFS_6, 1);
-  if (rc != E_OK) return rc;
-  if (pkt_buf_pos_ < 48 || !validate_checksum()) return E_CHKSUM;
+  // A late answer from the previous session (e.g. to the clock sync) can arrive
+  // first: skip a few of those instead of failing the logon.
+  for (int attempt = 0; attempt < 4; attempt++) {
+    E_RC rc = get_packet(hub, FFS_6, 1);
+    if (rc != E_OK) return rc;
+    if (pkt_buf_pos_ < 48 || !validate_checksum()) return E_CHKSUM;
 
-  uint16_t rcv_pkt_id = get_u16(pkt_buf_ + 27) & 0x7FFF;
-  if (pkt_id_ == rcv_pkt_id && get_u32(pkt_buf_ + 41) == (uint32_t)now) {
+    uint16_t rcv_pkt_id = get_u16(pkt_buf_ + 27) & 0x7FFF;
+    if (pkt_id_ != rcv_pkt_id || get_u32(pkt_buf_ + 41) != (uint32_t)now) {
+      ESP_LOGD(TAG, "[%s] Skipping packet that is not the logon response", mac_string_.c_str());
+      continue;
+    }
     inv_data_.SUSyID = get_u16(pkt_buf_ + 15);
     inv_data_.Serial = get_u32(pkt_buf_ + 17);
 
@@ -1238,11 +1244,21 @@ void SmaInverterDevice::publish_unavailable() {
 // ============================================================
 
 bool SmaInverterDevice::open_export_session_(SmaBluetoothHub *hub, int sock) {
+  first_archive_query_ = true;
   if (connect_and_logon_(hub)) return true;
   char msg[96];
   int len = snprintf(msg, sizeof(msg), "# [%s] connect/logon failed\r\n", mac_string_.c_str());
   SmaBluetoothHub::send_all(sock, msg, len);
   return false;
+}
+
+void SmaInverterDevice::report_unanswered_(int sock, uint32_t count) {
+  if (count == 0) return;
+  ESP_LOGW(TAG, "[%s] %u archive queries not answered", mac_string_.c_str(), (unsigned) count);
+  char msg[96];
+  int len = snprintf(msg, sizeof(msg), "# [%s] %u archive queries not answered\r\n", mac_string_.c_str(),
+                     (unsigned) count);
+  SmaBluetoothHub::send_all(sock, msg, len);
 }
 
 void SmaInverterDevice::close_export_session_(SmaBluetoothHub *hub) {
@@ -1256,6 +1272,11 @@ bool SmaInverterDevice::query_archive_(SmaBluetoothHub *hub, uint32_t command, t
   // or not at all: retry it once.
   for (int attempt = 0; attempt < 2; attempt++) {
     if (hub->should_stop()) return false;
+    // SB 5000TL-20 repeat the logon response every 10 s and answer the first
+    // query only about 30 s after logon.
+    const uint32_t answer_timeout = first_archive_query_ ? 45000 : 10000;
+    first_archive_query_ = false;
+    const TickType_t query_start = xTaskGetTickCount();
     hub->bt_flush_rx();
     do {
       pkt_id_ = (pkt_id_ + 1) & 0x7FFF;
@@ -1276,7 +1297,13 @@ bool SmaInverterDevice::query_archive_(SmaBluetoothHub *hub, uint32_t command, t
     int packets = 0;
     do {
       if (++packets > 512) break;
-      E_RC rc = get_packet(hub, inv_data_.btAddress, 1);
+      uint32_t timeout = 10000;
+      if (!answered) {
+        uint32_t elapsed = (xTaskGetTickCount() - query_start) * portTICK_PERIOD_MS;
+        if (elapsed >= answer_timeout) break;
+        timeout = answer_timeout - elapsed;
+      }
+      E_RC rc = get_packet(hub, inv_data_.btAddress, 1, timeout);
       if (rc != E_OK || pkt_buf_pos_ < 41 || !validate_checksum()) break;
       // A late answer to an earlier request can arrive first: skip it
       if ((get_u16(pkt_buf_ + 27) & 0x7FFF) != pkt_id_) {
@@ -1311,6 +1338,7 @@ bool SmaInverterDevice::stream_spot_history(SmaBluetoothHub *hub, int sock, time
   uint64_t prev_wh = 0;
   time_t prev_time = 0;
   uint32_t rows = 0;
+  uint32_t unanswered = 0;
   bool client_ok = true;
   auto on_record = [&](const uint8_t *p) {
     ArchiveRecord rec;
@@ -1334,10 +1362,11 @@ bool SmaInverterDevice::stream_spot_history(SmaBluetoothHub *hub, int sock, time
 
   for (time_t day = from; day <= to && client_ok; day += 86400) {
     // Window starts 10 min early so the first record of the day gets a power value
-    query_archive_(hub, 0x70000200, day - 600, day + 86100, ARCHIVE_RECORD_SIZE, on_record);
+    if (!query_archive_(hub, 0x70000200, day - 600, day + 86100, ARCHIVE_RECORD_SIZE, on_record)) unanswered++;
     if (!hub->wait_or_stop(hub->query_delay_ms())) break;
   }
 
+  if (client_ok && !hub->should_stop()) report_unanswered_(sock, unanswered);
   close_export_session_(hub);
   ESP_LOGI(TAG, "[%s] 5-minute export: %u rows%s", mac_string_.c_str(), (unsigned) rows,
            client_ok ? "" : " (client closed the connection)");
@@ -1356,6 +1385,7 @@ bool SmaInverterDevice::stream_daily_history(SmaBluetoothHub *hub, int sock, int
   uint64_t prev_wh = 0;
   long prev_day = -1;
   uint32_t rows = 0;
+  uint32_t unanswered = 0;
   bool client_ok = true;
 
   for (int y = start_year; y <= end_year && client_ok; y++) {
@@ -1394,13 +1424,15 @@ bool SmaInverterDevice::stream_daily_history(SmaBluetoothHub *hub, int sock, int
         return client_ok;
       };
 
-      query_archive_(hub, 0x70200200, month_start - 2 * 86400, month_start + 33 * 86400, ARCHIVE_RECORD_SIZE,
-                     on_record);
+      if (!query_archive_(hub, 0x70200200, month_start - 2 * 86400, month_start + 33 * 86400, ARCHIVE_RECORD_SIZE,
+                          on_record))
+        unanswered++;
       if (!hub->wait_or_stop(hub->query_delay_ms())) break;
     }
     if (hub->should_stop()) break;
   }
 
+  if (client_ok && !hub->should_stop()) report_unanswered_(sock, unanswered);
   close_export_session_(hub);
   ESP_LOGI(TAG, "[%s] Daily export: %u rows%s", mac_string_.c_str(), (unsigned) rows,
            client_ok ? "" : " (client closed the connection)");
@@ -1414,6 +1446,7 @@ bool SmaInverterDevice::stream_event_log(SmaBluetoothHub *hub, int sock, time_t 
   if (!open_export_session_(hub, sock)) return true;  // reported as a # line, try the next inverter
 
   uint32_t rows = 0;
+  uint32_t unanswered = 0;
   bool client_ok = true;
   auto on_record = [&](const uint8_t *p) {
     SmaEventData ev;
@@ -1442,10 +1475,11 @@ bool SmaInverterDevice::stream_event_log(SmaBluetoothHub *hub, int sock, time_t 
   const time_t chunk = (time_t) 30 * 86400;
   for (time_t cur = from; cur <= to && client_ok; cur += chunk) {
     time_t chunk_end = std::min(cur + chunk - 1, to);
-    query_archive_(hub, 0x70100200, cur, chunk_end, sizeof(SmaEventData), on_record);
+    if (!query_archive_(hub, 0x70100200, cur, chunk_end, sizeof(SmaEventData), on_record)) unanswered++;
     if (!hub->wait_or_stop(hub->query_delay_ms())) break;
   }
 
+  if (client_ok && !hub->should_stop()) report_unanswered_(sock, unanswered);
   close_export_session_(hub);
   ESP_LOGI(TAG, "[%s] Event export: %u rows%s", mac_string_.c_str(), (unsigned) rows,
            client_ok ? "" : " (client closed the connection)");

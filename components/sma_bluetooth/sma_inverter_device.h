@@ -154,6 +154,9 @@ class SmaInverterDevice {
                       const std::function<bool(const uint8_t *)> &on_record);
   bool open_export_session_(SmaBluetoothHub *hub, int sock);
   void close_export_session_(SmaBluetoothHub *hub);
+  // Adds a # line to the CSV when the inverter left queries unanswered
+  void report_unanswered_(int sock, uint32_t count);
+  bool first_archive_query_{true};  // since logon
 #endif
 
   // Packet building helpers
